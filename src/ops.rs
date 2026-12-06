@@ -1,0 +1,479 @@
+//! The operations the CLI and the MCP tools share (SPEC.md sections 6 and
+//! 11): list, stale, show, and the decisions expect, keep, snooze, release
+//! and kill. Each returns text for a person and a JSON value for `--json`
+//! and MCP.
+
+use crate::activity;
+use crate::detect::{self, Finding, Kind, Scope};
+use crate::evidence;
+use crate::json::Value;
+use crate::kill;
+use crate::model::{fmt_duration, parse_duration, Activity, Decision, Group};
+use crate::procs::Snapshot;
+use crate::shell;
+use crate::store::{self, str_array, Store};
+
+/// Text and JSON for one answer.
+pub struct Answer {
+    pub text: String,
+    pub json: Value,
+}
+
+/// Who is deciding when the caller does not say: the main agent inside
+/// Claude Code, otherwise the user at a terminal.
+pub fn default_by() -> String {
+    if std::env::var("CLAUDECODE").is_ok_and(|v| !v.is_empty()) {
+        "main".into()
+    } else {
+        "user".into()
+    }
+}
+
+fn sample(st: &Store, now: u64) -> Result<Snapshot, String> {
+    detect::sample_all(st, now).map_err(|e| format!("vigil: cannot read processes: {e}"))
+}
+
+fn owner(g: &Group) -> String {
+    match g.agent.as_str() {
+        "" => "unknown".into(),
+        "main" => "main".into(),
+        a => format!("{} {a}", g.agent_type),
+    }
+}
+
+/// The state shown by `vigil list`.
+fn state(st: &Store, g: &Group, a: &Activity, d: &Decision, snap: &Snapshot, now: u64) -> String {
+    if g.kind == "monitor" {
+        return if !g.finished.is_empty() {
+            format!("finished ({})", g.finished)
+        } else if g.expires > 0 && now >= g.expires {
+            "expired".into()
+        } else if detect::cannot_arrive_for(st, g, snap, now).is_some() {
+            "cannot-arrive".into()
+        } else {
+            "waiting".into()
+        };
+    }
+    if a.gone_at > 0 {
+        return if g.finished.is_empty() {
+            "gone".into()
+        } else {
+            format!("gone ({})", g.finished)
+        };
+    }
+    if a.sampled_at == 0 {
+        return "starting".into();
+    }
+    let mut s =
+        if shell::is_wait(&g.command) && detect::cannot_arrive_for(st, g, snap, now).is_some() {
+            "cannot-arrive".to_string()
+        } else if a.idle_samples == 0 {
+            "busy".to_string()
+        } else {
+            "idle".to_string()
+        };
+    if !a.listening.is_empty() {
+        s.push_str(", server");
+    } else if s == "idle" && !a.conns.is_empty() {
+        // Bytes on a connection are measured only by `stale` and the watcher.
+        s.push_str(", open connection");
+    }
+    if d.kept(now) {
+        s.push_str(", kept");
+    } else if d.snoozed(now) {
+        s.push_str(&format!(
+            ", snoozed {}",
+            fmt_duration(d.snooze_until.saturating_sub(now))
+        ));
+    }
+    s
+}
+
+fn in_scope(g: &Group, session: Option<&str>) -> bool {
+    session.is_none_or(|s| s == g.session)
+}
+
+/// `vigil list [--all] [--session <id>]`.
+pub fn list(st: &Store, all: bool, session: Option<&str>) -> Result<Answer, String> {
+    let now = store::now();
+    let snap = sample(st, now)?;
+    let mut rows = Vec::new();
+    let mut lines = Vec::new();
+    let mut groups = Group::all(st);
+    groups.sort_by_key(|g| g.registered);
+    for g in groups.into_iter().filter(|g| in_scope(g, session)) {
+        let a = Activity::load(st, &g.id);
+        let d = Decision::load(st, &g.id);
+        let gone = a.gone_at > 0
+            || (g.kind == "monitor"
+                && (!g.finished.is_empty() || (g.expires > 0 && now >= g.expires)));
+        if gone && !all {
+            continue;
+        }
+        let st_text = state(st, &g, &a, &d, &snap, now);
+        let waiters = detect::waiters_of(st, &g);
+        let age = now.saturating_sub(g.registered);
+        let idle = if a.sampled_at == 0 || a.gone_at > 0 || g.kind == "monitor" {
+            0
+        } else {
+            a.idle_for(now)
+        };
+        lines.push(format!(
+            "{:<18} {:<9} {:<8} {:<14} {:>8} {:>8}  {:<22} {}{}",
+            g.id,
+            g.class,
+            g.kind,
+            evidence::cut(&owner(&g), 14),
+            fmt_duration(age),
+            fmt_duration(idle),
+            st_text,
+            evidence::cut(&g.purpose, 40),
+            if waiters.is_empty() {
+                String::new()
+            } else {
+                format!("  [waited on by {}]", waiters.join(", "))
+            }
+        ));
+        rows.push(Value::obj(vec![
+            ("id", Value::str(&g.id)),
+            ("class", Value::str(&g.class)),
+            ("kind", Value::str(&g.kind)),
+            ("owner", Value::str(owner(&g))),
+            ("session", Value::str(&g.session)),
+            ("purpose", Value::str(&g.purpose)),
+            ("command", Value::str(&g.command)),
+            ("age_secs", Value::uint(age)),
+            ("idle_secs", Value::uint(idle)),
+            ("state", Value::str(&st_text)),
+            ("pgid", Value::int(g.pgid as i64)),
+            ("waiters", str_array(&waiters)),
+            ("expect_secs", Value::uint(d.expect_secs)),
+        ]));
+    }
+    let text = if lines.is_empty() {
+        "vigil: nothing watched.\n".to_string()
+    } else {
+        let mut t = format!(
+            "{:<18} {:<9} {:<8} {:<14} {:>8} {:>8}  {:<22} {}\n",
+            "ID", "CLASS", "KIND", "OWNER", "AGE", "IDLE", "STATE", "PURPOSE"
+        );
+        for l in lines {
+            t.push_str(&l);
+            t.push('\n');
+        }
+        t
+    };
+    Ok(Answer {
+        text,
+        json: Value::obj(vec![("groups", Value::Array(rows))]),
+    })
+}
+
+fn finding_value(f: &Finding, now: u64) -> Value {
+    Value::obj(vec![
+        ("id", Value::str(&f.group.id)),
+        ("kind", Value::str(f.kind.name())),
+        ("class", Value::str(&f.group.class)),
+        ("owner", Value::str(owner(&f.group))),
+        ("session", Value::str(&f.group.session)),
+        ("purpose", Value::str(&f.group.purpose)),
+        ("command", Value::str(&f.group.command)),
+        ("reason", Value::str(&f.reason)),
+        ("idle_secs", Value::uint(f.activity.idle_for(now))),
+        ("waiters", str_array(&f.waiters)),
+        (
+            "last_output",
+            str_array(&activity::last_output(&f.group, &f.activity, 5)),
+        ),
+        (
+            "narrower",
+            match evidence::hint(&f.group, &activity::last_output(&f.group, &f.activity, 5)) {
+                Some(h) => Value::String(h),
+                None => Value::Null,
+            },
+        ),
+        ("evidence", Value::String(evidence::block(f, now))),
+    ])
+}
+
+/// Idle groups that are not (yet) a check-in, for `vigil stale`.
+fn idle_rest(st: &Store, session: Option<&str>, have: &[Finding], now: u64) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for g in Group::all(st) {
+        if g.kind == "monitor" || !in_scope(&g, session) || have.iter().any(|f| f.group.id == g.id)
+        {
+            continue;
+        }
+        let a = Activity::load(st, &g.id);
+        if a.gone_at > 0 || a.sampled_at == 0 || a.idle_samples < detect::PAIR_IDLE_SAMPLES {
+            continue;
+        }
+        let d = Decision::load(st, &g.id);
+        if d.kept(now) || detect::busy_relative(st, &g, &a) {
+            continue;
+        }
+        let waiters = detect::waiters_of(st, &g);
+        out.push(Finding {
+            kind: Kind::Idle,
+            reason: format!(
+                "idle {}{}",
+                fmt_duration(a.idle_for(now)),
+                if g.owned() {
+                    ""
+                } else {
+                    "; not attributed to any session"
+                }
+            ),
+            key: String::new(),
+            group: g,
+            activity: a,
+            decision: d,
+            waiters,
+        });
+    }
+    out
+}
+
+/// `vigil stale [--session <id>]`: idle, cannot-arrive and leftovers, with
+/// evidence. A read: marks nothing as told.
+pub fn stale(st: &Store, session: Option<&str>) -> Result<Answer, String> {
+    let now = store::now();
+    let snap = sample(st, now)?;
+    let scope = Scope {
+        session: session.map(str::to_string),
+        include_told: true,
+    };
+    let mut found = crate::watch::findings_checked(st, &scope, &snap, now);
+    let rest = idle_rest(st, session, &found, now);
+    found.extend(rest);
+    let text = if found.is_empty() {
+        "vigil: nothing stale.\n".to_string()
+    } else {
+        let mut t = String::new();
+        for f in &found {
+            t.push_str(&evidence::block(f, now));
+            t.push('\n');
+        }
+        t
+    };
+    Ok(Answer {
+        text,
+        json: Value::obj(vec![(
+            "stale",
+            Value::Array(found.iter().map(|f| finding_value(f, now)).collect()),
+        )]),
+    })
+}
+
+fn load(st: &Store, id: &str) -> Result<Group, String> {
+    if !store::safe_name(id) {
+        return Err(format!("vigil: not a group id: {id:?}"));
+    }
+    Group::load(st, id).ok_or_else(|| format!("vigil: no watched group {id}; see vigil list --all"))
+}
+
+/// `vigil show <id>`: the full evidence block for one group.
+pub fn show(st: &Store, id: &str) -> Result<Answer, String> {
+    let g = load(st, id)?;
+    let now = store::now();
+    let snap = sample(st, now)?;
+    let scope = Scope {
+        session: Some(g.session.clone()).filter(|s| !s.is_empty()),
+        include_told: true,
+    };
+    let f = detect::findings(st, &scope, Some(&snap), now)
+        .into_iter()
+        .find(|f| f.group.id == g.id)
+        .unwrap_or_else(|| {
+            let a = Activity::load(st, &g.id);
+            let d = Decision::load(st, &g.id);
+            let st_text = state(st, &g, &a, &d, &snap, now);
+            Finding {
+                kind: if a.idle_samples == 0 && a.gone_at == 0 {
+                    Kind::Busy
+                } else {
+                    Kind::Idle
+                },
+                reason: st_text,
+                key: String::new(),
+                waiters: detect::waiters_of(st, &g),
+                group: g.clone(),
+                activity: a,
+                decision: d,
+            }
+        });
+    let mut text = evidence::block(&f, now);
+    if !f.decision.log.is_empty() {
+        text.push_str("  decisions:\n");
+        for l in &f.decision.log {
+            let (t, rest) = l.split_once(' ').unwrap_or(("0", l));
+            let when = t.parse().map(kill::utc).unwrap_or_default();
+            text.push_str(&format!("    {when} {rest}\n"));
+        }
+    }
+    let mut json = finding_value(&f, now);
+    if let Value::Object(pairs) = &mut json {
+        pairs.push(("decisions".into(), str_array(&f.decision.log)));
+    }
+    Ok(Answer { text, json })
+}
+
+fn decided(st: &Store, d: &mut Decision, now: u64, line: String) -> Result<(), String> {
+    d.log.push(format!("{now} {line}"));
+    d.save(st)
+        .map_err(|e| format!("vigil: cannot record the decision: {e}"))
+}
+
+fn duration(text: &str) -> Result<u64, String> {
+    parse_duration(text)
+        .filter(|d| *d > 0)
+        .ok_or_else(|| format!("vigil: not a duration: {text:?} (use 90s, 20m, 1h30m)"))
+}
+
+fn done(id: &str, text: String) -> Answer {
+    Answer {
+        json: Value::obj(vec![
+            ("id", Value::str(id)),
+            ("done", Value::Bool(true)),
+            ("text", Value::str(&text)),
+        ]),
+        text: text + "\n",
+    }
+}
+
+/// `vigil expect <id> <duration>`: how long it should take in all.
+pub fn expect(st: &Store, id: &str, dur: &str, by: &str) -> Result<Answer, String> {
+    let g = load(st, id)?;
+    let secs = duration(dur)?;
+    let now = store::now();
+    let mut d = Decision::load(st, &g.id);
+    d.expect_secs = secs;
+    d.snooze_until = 0;
+    decided(
+        st,
+        &mut d,
+        now,
+        format!("expect {} by {by}", fmt_duration(secs)),
+    )?;
+    let running = now.saturating_sub(g.registered);
+    Ok(done(
+        &g.id,
+        format!(
+            "vigil: {} expected to take {} (running {} so far); asked again only if it is idle past that.",
+            g.id,
+            fmt_duration(secs),
+            fmt_duration(running)
+        ),
+    ))
+}
+
+/// `vigil keep <id> [--until <duration>]`.
+pub fn keep(st: &Store, id: &str, until: Option<&str>, by: &str) -> Result<Answer, String> {
+    let g = load(st, id)?;
+    let now = store::now();
+    let mut d = Decision::load(st, &g.id);
+    d.keep = true;
+    d.keep_until = match until {
+        Some(u) => now + duration(u)?,
+        None => 0,
+    };
+    let span = match until {
+        Some(_) => format!("for {}", fmt_duration(d.keep_until - now)),
+        None => "until released".into(),
+    };
+    decided(st, &mut d, now, format!("keep {span} by {by}"))?;
+    Ok(done(
+        &g.id,
+        format!(
+            "vigil: {} kept {span}; no automatic step will touch it (release with vigil release {}).",
+            g.id, g.id
+        ),
+    ))
+}
+
+/// `vigil snooze <id> <duration>`.
+pub fn snooze(st: &Store, id: &str, dur: &str, by: &str) -> Result<Answer, String> {
+    let g = load(st, id)?;
+    let secs = duration(dur)?;
+    let now = store::now();
+    let mut d = Decision::load(st, &g.id);
+    d.snooze_until = now + secs;
+    decided(
+        st,
+        &mut d,
+        now,
+        format!("snooze {} by {by}", fmt_duration(secs)),
+    )?;
+    Ok(done(
+        &g.id,
+        format!(
+            "vigil: {} snoozed for {}; asked again after that if it is still idle.",
+            g.id,
+            fmt_duration(secs)
+        ),
+    ))
+}
+
+/// `vigil release <id>`: drop a keep mark and any snooze.
+pub fn release(st: &Store, id: &str, by: &str) -> Result<Answer, String> {
+    let g = load(st, id)?;
+    let now = store::now();
+    let mut d = Decision::load(st, &g.id);
+    d.keep = false;
+    d.keep_until = 0;
+    d.snooze_until = 0;
+    decided(st, &mut d, now, format!("release by {by}"))?;
+    Ok(done(
+        &g.id,
+        format!("vigil: {} released; it is watched as usual again.", g.id),
+    ))
+}
+
+/// `vigil kill <id> [--reason <text>] [--unowned]`. `Err` when refused;
+/// `Ok` with `survivors` non-empty when the kill failed.
+pub fn kill(
+    st: &Store,
+    id: &str,
+    reason: Option<&str>,
+    unowned: bool,
+    by: &str,
+) -> Result<(Answer, bool), String> {
+    let g = load(st, id)?;
+    let now = store::now();
+    let a = Activity::load(st, &g.id);
+    let auto = if a.sampled_at > 0 && a.idle_samples > 0 {
+        format!("idle {}", fmt_duration(a.idle_for(now)))
+    } else {
+        "asked to stop it".into()
+    };
+    let reason = reason.filter(|r| !r.trim().is_empty()).unwrap_or(&auto);
+    let r = kill::kill(
+        st,
+        &kill::Request {
+            id: &g.id,
+            by,
+            reason,
+            unowned,
+        },
+    )?;
+    let failed = !r.survivors.is_empty();
+    let json = Value::obj(vec![
+        ("id", Value::str(&r.id)),
+        (
+            "killed",
+            Value::Array(r.killed.iter().map(|p| Value::int(*p as i64)).collect()),
+        ),
+        (
+            "survivors",
+            Value::Array(r.survivors.iter().map(|p| Value::int(*p as i64)).collect()),
+        ),
+        ("text", Value::str(&r.text)),
+    ]);
+    Ok((
+        Answer {
+            text: r.text + "\n",
+            json,
+        },
+        failed,
+    ))
+}

@@ -1,0 +1,26 @@
+# Vigil: a stale process watcher and a monitor for the main agent.
+# `publish` stays false until the crate name is checked on crates.io.
+[package]
+name = "vigil"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.83"
+license = "MIT"
+publish = false
+description = "Watch agent-started processes, notice when they go idle or when an agent waits on something that cannot arrive, and tell the main agent. std only."
+readme = "README.md"
+repository = "https://github.com/IronAdamant/Vigil"
+autobins = false
+default-run = "vigil"
+
+[dependencies]
+
+[dev-dependencies]
+
+[[bin]]
+name = "vigil"
+path = "src/main.rs"
+
+[[bin]]
+name = "vigil-mcp"
+path = "src/bin/vigil_mcp.rs"

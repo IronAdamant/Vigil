@@ -1,0 +1,158 @@
+# Vigil
+
+[![CI](https://github.com/IronAdamant/Vigil/actions/workflows/ci.yml/badge.svg)](https://github.com/IronAdamant/Vigil/actions/workflows/ci.yml)
+
+Vigil watches the background processes coding agents start, notices when one
+has gone idle or when an agent waits on something that cannot arrive, and
+tells the main agent, with evidence. The agent decides; Vigil carries out the
+kill it asks for, announced and proven.
+
+One std-only Rust crate, no dependencies: the `vigil` CLI and the `vigil-mcp`
+stdio server (`vigil mcp` is the same program). macOS first; Linux and
+Windows compile but report that process reading is not supported yet.
+`SPEC.md` is the authority.
+
+## Why
+
+Agents start a dev server, a test run or an `until grep ...` loop in the
+background, then wait for a notification that never comes: the test runner
+printed its summary and hangs on an open handle, the producer exited before
+writing the line the waiter greps for, the server never says it is ready. The
+agent cannot see this while it waits, and nothing wakes it. Vigil can see it:
+the output stopped growing, the CPU is under 1 % of a core, no disk I/O, no
+new connection, and nobody holds the awaited file open for writing.
+
+## What it does
+
+- **Measures** every watched process group every 30 s (and when a member
+  exits): growth of its output or any file it writes, CPU, disk, new
+  connections. Any one means busy, and while a group is busy Vigil says
+  nothing. A wait's own polling CPU does not count. A group sharing its
+  output with a busy child that left its process group is busy too.
+- **Asks** the main agent when a decision is due:
+  - an agent waits on a group that has been idle for a minute (the pair);
+  - a group runs past the time the agent said it would take, and is idle;
+  - a wait cannot complete: the pattern is absent and no process writes the file;
+  - a leftover nobody waits on has been idle for 45 minutes;
+  - processes from an ended session are still running.
+- **Shows evidence** with each check-in: the signals, the last output lines,
+  who waits (including a main agent waiting through a sub-agent), and a
+  narrower rerun hint when it recognises the shape.
+- **Kills on request**. It re-checks identity (pid, start time, argv hash),
+  writes `[vigil] killed at ...` into the task's own output, sends TERM to the
+  group, then KILL after 2 s, and proves the group is gone. It never kills
+  Claude Code, Vigil, another user's process, or an unattributed group unless
+  told `--unowned`.
+- **One rule of its own** (section 9): an hour after a session ended, what it
+  left running is killed unless kept. No one is left to ask.
+
+## Install
+
+```sh
+cargo install --git https://github.com/IronAdamant/Vigil --locked
+```
+
+or from a clone:
+
+```sh
+cargo build --release
+cp target/release/vigil target/release/vigil-mcp ~/.local/bin/
+```
+
+## Claude Code hooks
+
+The hooks record what agents start and wait on. Each does local file work
+only. In `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "vigil hook session-start" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "vigil hook session-end" }] }],
+    "PreToolUse": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "vigil hook pre-tool" }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "vigil hook post-tool" }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "vigil hook stop" }] }],
+    "SubagentStop": [{ "hooks": [{ "type": "command", "command": "vigil hook subagent-stop" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "vigil hook prompt-submit" }] }]
+  }
+}
+```
+
+The session start brief tells the main agent to run
+`vigil watch --session <id>` with `run_in_background` when it starts
+background work. The watcher is silent while things are busy and exits with
+the check-in as its output, which wakes the agent. The agent decides, then
+starts it again. While the agent is active and no watcher runs, the hooks
+add due check-ins to its context, at most once a minute.
+
+Without hooks, `vigil scan` finds Claude Code task shells by their output
+files, and children they left behind.
+
+## MCP
+
+```json
+{ "mcpServers": { "vigil": { "command": "vigil-mcp" } } }
+```
+
+Tools: `vigil_list`, `vigil_stale`, `vigil_show`, `vigil_expect`,
+`vigil_keep`, `vigil_snooze`, `vigil_release`, `vigil_kill`. `watch` is not a
+tool: it has to run as a background task.
+
+## Commands
+
+```
+vigil list [--all] [--session ID] [--json]
+vigil stale [--session ID] [--json]
+vigil show ID [--json]
+vigil watch [--session ID] [--once]
+vigil expect ID DURATION      vigil keep ID [--until DURATION]
+vigil snooze ID DURATION      vigil release ID
+vigil kill ID [--reason TEXT] [--unowned]
+vigil scan [--json]           vigil hook EVENT       vigil ready [--json]
+vigil mcp
+```
+
+A check-in looks like this:
+
+```
+vigil: ttest "run the test suite" (waited-on-and-idle, task, owner main, session 21c6e53d)
+  why:       waited on, and idle 1m4s
+  command:   npx jest
+  running:   2m10s; last active 1m4s ago (output)
+  now:       no output growth, CPU 0.00 % (under the 1 % floor), no disk I/O, no connections, no listening port
+  waiting:   main
+  last output:
+    | Tests:       48 passed, 48 total
+    | Ran all test suites.
+  narrower:  its output already holds a final summary, so the results above are final; if you rerun it, add the runner's exit flag (--forceExit, --watch=false, `vitest run`)
+  decide:    vigil expect ttest <duration> | vigil keep ttest | vigil snooze ttest <duration> | vigil kill ttest
+```
+
+State lives outside any repository: `$VIGIL_STATE_DIR`, else
+`$XDG_STATE_HOME/vigil`, else `~/.local/state/vigil`. Records of ended
+sessions are removed a week after their last process is gone.
+
+## Limits
+
+- macOS only for process reading in this version (libproc, kqueue, no root).
+- The hook fields `backgroundTaskId`, `backgroundOutputPath` and
+  `background_tasks` are not in Claude Code's public docs (seen in 2.1.337).
+  If they go away, `vigil scan` still finds task shells by their output files.
+- Bytes moved on an open connection are measured with macOS `nettop`, and
+  only when a group with a connection would be reported idle; per sample,
+  network activity is a new connection (SPEC.md sections 14 and 17).
+- In headless `claude -p` runs Claude Code kills background commands after
+  10 minutes, `vigil watch` included; its notification wakes the agent,
+  which restarts it.
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+`tests/scenarios.rs` runs the SPEC.md section 15 scenarios against the stall
+fixtures in `tests/fixtures` (C programs that hang the way real tools do),
+with a 1 s sample period. MIT licence.

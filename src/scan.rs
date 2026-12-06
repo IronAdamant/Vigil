@@ -1,0 +1,261 @@
+//! `vigil scan` (SPEC.md section 11): find what the hooks did not register,
+//! from the OS view alone. Works standalone, with no hooks installed.
+//!
+//! - A process writing to a Claude Code task file
+//!   (`.../claude-<uid>/<slug>/<session>/tasks/<task>.output`) is that task:
+//!   registered as `task` under its task id, or, if the task already has
+//!   another process group, as `detached` under `g<pgid>-<start>`.
+//! - An orphaned process group (parent launchd) running inside a project
+//!   folder where an agent session worked, not otherwise known, is
+//!   registered as `unmarked`: reported, never killed without `--unowned`.
+
+use crate::activity;
+use crate::detect;
+use crate::json::Value;
+use crate::model::{argv_hash, Group, Member, Session};
+use crate::procs::{self, Snapshot};
+use crate::shell;
+use crate::store::{self, Store};
+use crate::sys::{self, ProcInfo};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What one scan registered, one line each, plus notes.
+#[derive(Debug, Default)]
+pub struct Report {
+    pub registered: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+fn members(ps: &[&ProcInfo]) -> Vec<Member> {
+    ps.iter()
+        .map(|p| Member {
+            pid: p.pid,
+            start_us: p.start_us,
+        })
+        .collect()
+}
+
+fn command_of(leader: Option<&ProcInfo>, ps: &[&ProcInfo]) -> (String, String) {
+    let pid = leader.map(|p| p.pid).unwrap_or(ps[0].pid);
+    match sys::argv(pid) {
+        Some(a) => (shell::unwrap_claude(&a), argv_hash(&a)),
+        None => (
+            leader.map(|p| p.comm.clone()).unwrap_or_default(),
+            String::new(),
+        ),
+    }
+}
+
+/// The group is Vigil's own watcher, a Claude process, or Vigil itself.
+fn excluded(ps: &[&ProcInfo]) -> bool {
+    let me = std::process::id() as i32;
+    ps.iter().any(|p| {
+        p.pid == me
+            || procs::is_claude(p)
+            || sys::argv(p.pid).is_some_and(|a| shell::runs_vigil_watch(&shell::unwrap_claude(&a)))
+    })
+}
+
+fn known_pgids(st: &Store) -> BTreeMap<i32, String> {
+    let mut m = BTreeMap::new();
+    for g in Group::all(st) {
+        if g.pgid > 0 && crate::model::Activity::load(st, &g.id).gone_at == 0 {
+            m.insert(g.pgid, g.id.clone());
+        }
+    }
+    m
+}
+
+pub fn scan(st: &Store, now: u64) -> Result<Report, String> {
+    scan_in(st, now, None)
+}
+
+/// A scan limited to one session's task files (the watcher's rescan before
+/// it reports something idle; adversarial run, 6 Dec: an unscoped rescan
+/// registered other sessions' tasks). With a session, unmarked groups are
+/// not looked for.
+pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, String> {
+    let snap = Snapshot::take().map_err(|e| format!("vigil: cannot read processes: {e}"))?;
+    let mut rep = Report::default();
+    let mut known = known_pgids(st);
+
+    // Process groups of this user, by pgid.
+    let mut groups: BTreeMap<i32, Vec<&ProcInfo>> = BTreeMap::new();
+    for p in snap.mine() {
+        if p.pgid > 1 {
+            groups.entry(p.pgid).or_default().push(p);
+        }
+    }
+    for ps in groups.values_mut() {
+        ps.sort_by_key(|p| p.pid);
+    }
+
+    // 1. Task files.
+    let mut missing_fields: BTreeSet<String> = BTreeSet::new();
+    for (&pgid, ps) in &groups {
+        if known.contains_key(&pgid) {
+            continue;
+        }
+        let mut found = None;
+        for p in ps {
+            if let Some(fds) = sys::fds(p.pid) {
+                for (path, _, _) in procs::outputs(&fds) {
+                    if let Some(tp) = procs::task_path(&path) {
+                        found = Some((path, tp));
+                        break;
+                    }
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let Some((path, tp)) = found else { continue };
+        if !store::safe_name(&tp.task) || !store::safe_name(&tp.session) || excluded(ps) {
+            continue;
+        }
+        if session.is_some_and(|s| s != tp.session) {
+            continue;
+        }
+        let leader = snap.procs.get(&pgid);
+        let (command, hash) = command_of(leader, ps);
+        let cwd = sys::cwd(ps[0].pid).unwrap_or_default();
+        let existing = Group::load(st, &tp.task);
+        let (id, class) = match &existing {
+            None => (tp.task.clone(), "task"),
+            Some(g) if g.pgid == 0 => (tp.task.clone(), "task"),
+            Some(_) => {
+                let first = ps.iter().map(|p| p.start_us).min().unwrap_or(0);
+                (format!("g{pgid}-{}", first / 1_000_000), "detached")
+            }
+        };
+        if class == "detached" && Group::load(st, &id).is_some() {
+            continue;
+        }
+        let mut g = match existing.filter(|g| g.pgid == 0 && class == "task") {
+            Some(g) => g,
+            None => Group {
+                id: id.clone(),
+                class: class.into(),
+                kind: "shell".into(),
+                session: tp.session.clone(),
+                project: cwd,
+                purpose: "found by vigil scan".into(),
+                command,
+                output: path.clone(),
+                registered: now,
+                ..Group::default()
+            },
+        };
+        g.pgid = pgid;
+        g.uid = snap.uid;
+        g.members = members(ps);
+        g.argv_hash = hash;
+        if g.output.is_empty() {
+            g.output = path;
+        }
+        if g.save(st).is_ok() {
+            if class == "task"
+                && Session::load(st, &tp.session).is_some()
+                && g.purpose == "found by vigil scan"
+            {
+                missing_fields.insert(tp.session.clone());
+            }
+            activity::sample(st, &g, &snap, now);
+            known.insert(pgid, g.id.clone());
+            rep.registered.push(format!(
+                "{} ({}, session {}): {}",
+                g.id,
+                g.class,
+                detect::short(&g.session),
+                crate::evidence::cut(&g.command, 80)
+            ));
+        }
+    }
+    for sid in missing_fields {
+        let mark = format!("fields-{sid}");
+        if st.read("throttle", &mark).is_none() {
+            let _ = st.write(
+                "throttle",
+                &mark,
+                &Value::obj(vec![("at", Value::uint(now))]),
+            );
+            rep.notes.push(format!(
+                "session {}: the hooks did not register a running task; Claude Code's hook input may lack backgroundTaskId (undocumented). Vigil found it by its output file instead.",
+                detect::short(&sid)
+            ));
+        }
+    }
+
+    // 2. Unmarked: orphaned groups inside a folder an agent session worked in.
+    let mut projects: BTreeSet<String> = BTreeSet::new();
+    for s in Session::all(st) {
+        if !s.project.is_empty() {
+            projects.insert(s.project);
+        }
+    }
+    for g in Group::all(st) {
+        if !g.project.is_empty() {
+            projects.insert(g.project);
+        }
+    }
+    let projects: Vec<String> = projects
+        .into_iter()
+        .filter(|p| p.len() > 1)
+        .map(|p| {
+            std::fs::canonicalize(&p)
+                .map(|c| c.to_string_lossy().into_owned())
+                .unwrap_or(p)
+        })
+        .collect();
+    if !projects.is_empty() && session.is_none() {
+        for (&pgid, ps) in &groups {
+            if known.contains_key(&pgid) || !snap.orphaned(pgid) || excluded(ps) {
+                continue;
+            }
+            let leader = snap.procs.get(&pgid);
+            let (command, hash) = command_of(leader, ps);
+            if command.contains(".app/Contents/") || command.starts_with("/System/") {
+                continue;
+            }
+            let Some(cwd) = sys::cwd(ps[0].pid) else {
+                continue;
+            };
+            let Some(project) = projects
+                .iter()
+                .find(|p| cwd == **p || cwd.starts_with(&format!("{p}/")))
+            else {
+                continue;
+            };
+            let first = ps.iter().map(|p| p.start_us).min().unwrap_or(0);
+            let id = format!("g{pgid}-{}", first / 1_000_000);
+            if Group::load(st, &id).is_some() {
+                continue;
+            }
+            let g = Group {
+                id,
+                class: "unmarked".into(),
+                kind: "shell".into(),
+                project: project.clone(),
+                purpose: "found by vigil scan, no owner".into(),
+                command,
+                registered: now,
+                pgid,
+                uid: snap.uid,
+                members: members(ps),
+                argv_hash: hash,
+                ..Group::default()
+            };
+            if g.save(st).is_ok() {
+                activity::sample(st, &g, &snap, now);
+                rep.registered.push(format!(
+                    "{} (unmarked, in {}): {}",
+                    g.id,
+                    g.project,
+                    crate::evidence::cut(&g.command, 80)
+                ));
+            }
+        }
+    }
+    Ok(rep)
+}

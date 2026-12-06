@@ -1,0 +1,387 @@
+//! The four activity signals and the idle clock (SPEC.md section 4).
+//!
+//! A group is active in a window if its output grew, its CPU was at least
+//! 1 % of one core, its disk counters moved, or it gained a connection. Any
+//! one resets the clock. Samples closer than `min_window()` seconds apart are
+//! not taken, so a CLI call right after the watcher's sample changes nothing.
+
+use crate::model::{Activity, Group, Member};
+use crate::procs::{self, Snapshot};
+use crate::store::Store;
+use crate::sys::{self, Fd};
+
+/// CPU floor, in hundredths of a percent of one core (1 %).
+pub const CPU_FLOOR_BP: u64 = 100;
+/// Shortest window between two samples, seconds.
+pub const MIN_WINDOW: u64 = 5;
+/// The watcher's sample period, seconds (SPEC.md section 4).
+pub const SAMPLE_SECS: u64 = 30;
+
+/// The sample period: `SAMPLE_SECS`, or `VIGIL_SAMPLE_SECS` (tests).
+pub fn sample_secs() -> u64 {
+    std::env::var("VIGIL_SAMPLE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(SAMPLE_SECS)
+}
+
+/// The shortest window between samples: never more than the period.
+pub fn min_window() -> u64 {
+    MIN_WINDOW.min(sample_secs())
+}
+
+/// Find the group's process group: the recorded one, or (for a task) the
+/// group of whoever writes its output file.
+pub fn resolve(g: &mut Group, snap: &Snapshot) -> bool {
+    if g.pgid > 0 && !snap.group(g.pgid).is_empty() {
+        return true;
+    }
+    if g.pgid > 0 || g.output.is_empty() {
+        return false;
+    }
+    for p in snap.mine() {
+        let Some(fds) = sys::fds(p.pid) else { continue };
+        if procs::outputs(&fds)
+            .iter()
+            .any(|(path, _, _)| *path == g.output)
+        {
+            g.pgid = p.pgid;
+            g.uid = p.uid;
+            g.members = snap
+                .group(p.pgid)
+                .iter()
+                .map(|m| Member {
+                    pid: m.pid,
+                    start_us: m.start_us,
+                })
+                .collect();
+            if let Some(leader) = snap.procs.get(&p.pgid) {
+                if let Some(a) = sys::argv(leader.pid) {
+                    g.argv_hash = crate::model::argv_hash(&a);
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// The live members of the group, if it is still the group that was
+/// registered: some recorded member is alive, or the leader is gone (a
+/// leaderless group cannot have been re-created under a reused pid).
+pub fn live_members<'a>(g: &Group, snap: &'a Snapshot) -> Vec<&'a sys::ProcInfo> {
+    if g.pgid <= 1 {
+        return Vec::new();
+    }
+    let now = snap.group(g.pgid);
+    let recorded_alive = now.iter().any(|p| {
+        g.members
+            .iter()
+            .any(|m| m.pid == p.pid && m.start_us == p.start_us)
+    });
+    let leader_alive = now.iter().any(|p| p.pid == g.pgid);
+    if recorded_alive || (!leader_alive && !g.members.is_empty()) {
+        now
+    } else {
+        Vec::new()
+    }
+}
+
+fn entry_parts(e: &str) -> Option<(i32, u64, u64, u64)> {
+    let mut it = e.split(':');
+    Some((
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+    ))
+}
+
+/// Take one sample of the group and update its activity record.
+pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
+    let mut a = Activity::load(st, &g.id);
+    if a.gone_at > 0 {
+        return a;
+    }
+    let members = live_members(g, snap);
+    if members.is_empty() {
+        if g.pgid > 0 || a.sampled_at > 0 {
+            a.gone_at = now;
+            a.alive.clear();
+            let _ = a.save(st);
+        }
+        return a;
+    }
+    let first = a.sampled_at == 0;
+    let window = now.saturating_sub(a.sampled_at);
+    if !first && window < min_window() {
+        return a;
+    }
+
+    let mut cpu_delta = 0u64;
+    let mut disk_delta = 0u64;
+    let mut alive = Vec::new();
+    let mut outputs: Vec<(String, u64, bool)> = Vec::new();
+    let mut written: Vec<(String, u64)> = Vec::new();
+    let mut conns = Vec::new();
+    let mut listening = Vec::new();
+    for p in &members {
+        let use_ = sys::usage(p.pid).unwrap_or_default();
+        let prev = a
+            .alive
+            .iter()
+            .filter_map(|e| entry_parts(e))
+            .find(|(pid, start, _, _)| *pid == p.pid && *start == p.start_us);
+        match prev {
+            Some((_, _, c, d)) => {
+                cpu_delta += use_.cpu_ns.saturating_sub(c);
+                disk_delta += use_.disk_bytes.saturating_sub(d);
+            }
+            None if !first => {
+                cpu_delta += use_.cpu_ns;
+                disk_delta += use_.disk_bytes;
+            }
+            None => {}
+        }
+        alive.push(format!(
+            "{}:{}:{}:{}",
+            p.pid, p.start_us, use_.cpu_ns, use_.disk_bytes
+        ));
+        if let Some(fds) = sys::fds(p.pid) {
+            for o in procs::outputs(&fds) {
+                if !outputs.iter().any(|(q, _, _)| *q == o.0) {
+                    outputs.push(o);
+                }
+            }
+            // Files it writes itself count as output too (adversarial run,
+            // 6 Dec: a logger writing only its own file read idle).
+            for (path, size) in procs::written(&fds) {
+                if !outputs.iter().any(|(q, _, _)| *q == path)
+                    && !written.iter().any(|(q, _)| *q == path)
+                {
+                    written.push((path, size));
+                }
+            }
+            for f in fds {
+                if let Fd::Socket {
+                    listen,
+                    connected,
+                    local_port,
+                    remote_port,
+                    ..
+                } = f
+                {
+                    if listen {
+                        let l = local_port.to_string();
+                        if !listening.contains(&l) {
+                            listening.push(l);
+                        }
+                    } else if connected {
+                        conns.push(format!("{local_port}-{remote_port}"));
+                    }
+                }
+            }
+        }
+    }
+    conns.sort();
+    conns.dedup();
+
+    let size_before = |path: &str| -> Option<u64> {
+        a.outputs.iter().find_map(|e| {
+            let (p, s) = e.rsplit_once('=')?;
+            (p == path).then(|| s.parse().ok()).flatten()
+        })
+    };
+    let output_grew = outputs
+        .iter()
+        .map(|(p, size, _)| (p, size))
+        .chain(written.iter().map(|(p, size)| (p, size)))
+        .any(|(p, size)| size_before(p).is_some_and(|b| *size > b));
+    let new_conn = conns.iter().any(|c| !a.conns.contains(c));
+    let cpu_bp = if window > 0 {
+        (cpu_delta as u128 * 10_000 / (window as u128 * 1_000_000_000)) as u64
+    } else {
+        0
+    };
+    // A wait's own CPU is its polling (on macOS a `grep; sleep 2` loop costs
+    // about 0.85 % of a core in process starts alone), not work: for a wait
+    // command, CPU is not activity.
+    let cpu_busy = cpu_bp >= CPU_FLOOR_BP && !crate::shell::is_wait(&g.command);
+    let disk_busy = disk_delta > 0;
+
+    if first {
+        a.first_seen = now;
+        a.last_active = now.max(g.registered.min(now));
+        a.last_signal = "start".into();
+        a.idle_samples = 0;
+    } else {
+        let signal = if output_grew {
+            Some("output")
+        } else if cpu_busy {
+            Some("cpu")
+        } else if disk_busy {
+            Some("disk")
+        } else if new_conn {
+            Some("network")
+        } else {
+            None
+        };
+        match signal {
+            Some(s) => {
+                a.last_active = now;
+                a.last_signal = s.into();
+                a.idle_samples = 0;
+            }
+            None => a.idle_samples += 1,
+        }
+    }
+    a.cpu_bp = if first { 0 } else { cpu_bp };
+    a.sampled_at = now;
+    a.cpu_ns = alive
+        .iter()
+        .filter_map(|e| entry_parts(e))
+        .map(|(_, _, c, _)| c)
+        .sum();
+    a.disk_bytes = alive
+        .iter()
+        .filter_map(|e| entry_parts(e))
+        .map(|(_, _, _, d)| d)
+        .sum();
+    a.alive = alive;
+    a.output_unlinked = outputs.iter().any(|(_, _, u)| *u);
+    a.outputs = outputs
+        .iter()
+        .map(|(p, s, _)| format!("{p}={s}"))
+        .chain(written.iter().map(|(p, s)| format!("{p}={s}")))
+        .collect();
+    a.conns = conns;
+    a.listening = listening;
+    a.orphaned = snap.orphaned(g.pgid);
+    let _ = a.save(st);
+    a
+}
+
+/// The last `n` lines of the group's output, from its task file or the
+/// first output file a member holds.
+pub fn last_output(g: &Group, a: &Activity, n: usize) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    if !g.output.is_empty() {
+        paths.push(g.output.clone());
+    }
+    for e in &a.outputs {
+        if let Some((p, _)) = e.rsplit_once('=') {
+            if !paths.iter().any(|q| q == p) {
+                paths.push(p.to_string());
+            }
+        }
+    }
+    for p in paths {
+        if let Some(lines) = tail(&p, n) {
+            if !lines.is_empty() {
+                return lines;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// The last `n` non-empty lines of a file, reading at most its last 64 KiB.
+pub fn tail(path: &str, n: usize) -> Option<Vec<String>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(64 * 1024);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.chars().take(200).collect())
+        .collect();
+    let keep = lines.len().saturating_sub(n);
+    Some(lines.split_off(keep))
+}
+
+/// Bytes moved by `pids` over about a second, from macOS `nettop` (no
+/// privileges needed). `None` when it cannot be measured. A process start,
+/// so it is used only when a group with open connections is about to be
+/// reported idle, never per sample (SPEC.md section 17).
+pub fn network_bytes_moved(pids: &[i32]) -> Option<u64> {
+    if pids.is_empty() || !std::path::Path::new("/usr/bin/nettop").exists() {
+        return None;
+    }
+    let mut cmd = std::process::Command::new("/usr/bin/nettop");
+    cmd.args([
+        "-P",
+        "-L",
+        "2",
+        "-s",
+        "1",
+        "-x",
+        "-n",
+        "-J",
+        "bytes_in,bytes_out",
+    ]);
+    for p in pids {
+        cmd.arg("-p").arg(p.to_string());
+    }
+    let out = cmd.stderr(std::process::Stdio::null()).output().ok()?;
+    parse_nettop(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Total bytes of the last block minus the first, from `nettop -P -L 2`.
+pub fn parse_nettop(text: &str) -> Option<u64> {
+    let mut blocks: Vec<u64> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with(",bytes_in") {
+            blocks.push(0);
+            continue;
+        }
+        let mut cols = line.split(',');
+        let _name = cols.next();
+        let a: u64 = cols.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+        let b: u64 = cols.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+        if let Some(last) = blocks.last_mut() {
+            *last += a + b;
+        }
+    }
+    match blocks.as_slice() {
+        [first, .., last] => Some(last.saturating_sub(*first)),
+        _ => None,
+    }
+}
+
+/// Before an idle group with open connections is reported: did it move
+/// bytes on them just now? If so, record network activity.
+pub fn network_active(st: &Store, a: &mut Activity, now: u64) -> bool {
+    if a.conns.is_empty() {
+        return false;
+    }
+    let pids: Vec<i32> = a
+        .alive
+        .iter()
+        .filter_map(|e| entry_parts(e))
+        .map(|(pid, _, _, _)| pid)
+        .collect();
+    if network_bytes_moved(&pids).is_some_and(|n| n > 0) {
+        a.last_active = now;
+        a.last_signal = "network".into();
+        a.idle_samples = 0;
+        let _ = a.save(st);
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_nettop() {
+        let t = ",bytes_in,bytes_out,\ncurl.1,1000,10,\n,bytes_in,bytes_out,\ncurl.1,1500,10,\n";
+        assert_eq!(super::parse_nettop(t), Some(500));
+        assert_eq!(super::parse_nettop(",bytes_in,bytes_out,\n"), None);
+    }
+}

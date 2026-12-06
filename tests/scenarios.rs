@@ -1,0 +1,668 @@
+//! SPEC.md section 15: the milestone 3 scenarios, run against the compiled
+//! stall fixtures in `tests/fixtures` (from the milestone 1 investigation).
+//! Each test drives the `vigil` binary with its own state folder, a fast
+//! sample period (`VIGIL_SAMPLE_SECS=1`) and hook input it writes itself, so
+//! no Claude Code session is needed. macOS only, for now (section 14).
+#![cfg(target_os = "macos")]
+
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use vigil::model::{Group, Session};
+use vigil::store::Store;
+
+const FIXTURES: &[&str] = &[
+    "build", "ingest", "serve", "test", "busy", "spin", "listen", "stubborn",
+];
+
+/// Compile every fixture once per test run.
+fn bin_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fixtures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        for f in FIXTURES {
+            let ok = Command::new("cc")
+                .args(["-O0", "-o"])
+                .arg(dir.join(f))
+                .arg(src.join(format!("{f}.c")))
+                .status()
+                .expect("cc runs")
+                .success();
+            assert!(ok, "fixture {f} compiles");
+        }
+        std::fs::canonicalize(&dir).unwrap()
+    })
+}
+
+/// The full path of a compiled fixture (`test` is also a shell builtin).
+fn fx(name: &str) -> String {
+    bin_dir().join(name).display().to_string()
+}
+
+fn pause(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// One scenario: a project folder, a state folder, a session, and the
+/// process groups it started (killed on drop).
+struct Env {
+    dir: PathBuf,
+    state: PathBuf,
+    sid: String,
+    pgids: Vec<i32>,
+}
+
+impl Env {
+    fn new(name: &str) -> Env {
+        let base = std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let root = base.join(format!("scenario-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("project");
+        let state = root.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let sid = format!("sess-{name}");
+        let e = Env {
+            dir,
+            state,
+            sid,
+            pgids: Vec::new(),
+        };
+        e.hook("session-start", &e.base_json("SessionStart", ""));
+        e
+    }
+
+    fn store(&self) -> Store {
+        Store::at(&self.state)
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_vigil"));
+        c.env("VIGIL_STATE_DIR", &self.state)
+            .env("VIGIL_SAMPLE_SECS", "1")
+            // The test process stands in for Claude Code: the session is
+            // alive while the test runs.
+            .env("CLAUDE_PID", std::process::id().to_string())
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .current_dir(&self.dir);
+        c
+    }
+
+    fn vigil(&self, args: &[&str]) -> (i32, String, String) {
+        let o = self.cmd().args(args).output().unwrap();
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    }
+
+    fn hook(&self, event: &str, input: &str) -> String {
+        let mut c = self.cmd();
+        c.args(["hook", event])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let o = child.wait_with_output().unwrap();
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    fn base_json(&self, event: &str, rest: &str) -> String {
+        format!(
+            "{{\"session_id\":\"{}\",\"cwd\":\"{}\",\"hook_event_name\":\"{event}\"{rest}}}",
+            self.sid,
+            self.dir.display()
+        )
+    }
+
+    fn output_path(&self, task: &str) -> PathBuf {
+        let d = self
+            .dir
+            .parent()
+            .unwrap()
+            .join(format!("claude-501/project/{}/tasks", self.sid));
+        std::fs::create_dir_all(&d).unwrap();
+        d.join(format!("{task}.output"))
+    }
+
+    /// Start `script` the way Claude Code starts a background Bash call: its
+    /// own process group, output to the task file. Then the PostToolUse
+    /// hook registers it.
+    fn task(&mut self, task: &str, script: &str) -> Child {
+        let out = self.output_path(task);
+        let f = std::fs::File::create(&out).unwrap();
+        let child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .current_dir(&self.dir)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir().display()))
+            .stdin(Stdio::null())
+            .stdout(f.try_clone().unwrap())
+            .stderr(f)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        self.pgids.push(child.id() as i32);
+        let rest = format!(
+            ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-{task}\",\"tool_input\":{{\"command\":{},\"description\":\"{task} fixture\",\"run_in_background\":true}},\"tool_response\":{{\"backgroundTaskId\":\"{task}\",\"backgroundOutputPath\":\"{}\"}}",
+            json_str(script),
+            out.display()
+        );
+        self.hook("post-tool", &self.base_json("PostToolUse", &rest));
+        child
+    }
+
+    /// The main agent stops with these tasks running: it waits on them.
+    fn main_waits_on(&self, tasks: &[&str]) {
+        let list: Vec<String> = tasks
+            .iter()
+            .map(|t| format!("{{\"id\":\"{t}\",\"status\":\"running\"}}"))
+            .collect();
+        let rest = format!(",\"background_tasks\":[{}]", list.join(","));
+        self.hook("stop", &self.base_json("Stop", &rest));
+    }
+
+    /// Run `vigil stale` once a second until `pred` holds, or panic.
+    fn stale_until(&self, secs: u64, pred: impl Fn(&str) -> bool) -> String {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let (_, out, _) = self.vigil(&["stale"]);
+            if pred(&out) {
+                return out;
+            }
+            assert!(Instant::now() < end, "timed out; last stale:\n{out}");
+            pause(1100);
+        }
+    }
+
+    fn state_of(&self, id: &str) -> String {
+        let (_, out, _) = self.vigil(&["list", "--all", "--json"]);
+        let v = vigil::json::parse(&out).unwrap();
+        v.get("groups")
+            .and_then(|g| g.as_array())
+            .unwrap()
+            .iter()
+            .find(|g| g.get("id").and_then(|i| i.as_str()) == Some(id))
+            .and_then(|g| g.get("state").and_then(|s| s.as_str()))
+            .unwrap_or("missing")
+            .to_string()
+    }
+
+    /// Sample `n` times, a little over a second apart.
+    fn samples(&self, n: usize) {
+        for _ in 0..n {
+            self.vigil(&["list"]);
+            pause(1100);
+        }
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        for g in &self.pgids {
+            let _ = vigil::sys::signal_group(*g, vigil::sys::SIGKILL);
+        }
+    }
+}
+
+fn json_str(s: &str) -> String {
+    vigil::json::Value::str(s).to_json()
+}
+
+fn alive(pid: i32) -> bool {
+    vigil::sys::info(pid).is_some_and(|p| !p.zombie)
+}
+
+fn reap(mut c: Child) {
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+// Busy means silent.
+#[test]
+fn busy_output_is_silent_even_when_waited_on() {
+    let mut e = Env::new("busy");
+    let c = e.task("tbusy", &fx("busy"));
+    e.main_waits_on(&["tbusy"]);
+    e.samples(5);
+    let (_, out, _) = e.vigil(&["stale"]);
+    assert!(!out.contains("tbusy"), "busy group reported:\n{out}");
+    assert!(e.state_of("tbusy").starts_with("busy"));
+    reap(c);
+}
+
+// Long-running but busy (CPU, no output) is not idle.
+#[test]
+fn cpu_bound_without_output_is_busy() {
+    let mut e = Env::new("spin");
+    let c = e.task("tspin", &fx("spin"));
+    e.main_waits_on(&["tspin"]);
+    e.samples(4);
+    assert!(e.state_of("tspin").starts_with("busy"));
+    let (_, out, _) = e.vigil(&["stale"]);
+    assert!(!out.contains("tspin"), "{out}");
+    reap(c);
+}
+
+// An idle server reads idle on the network signal but is classed a server,
+// and is not a leftover while its session lives.
+#[test]
+fn idle_server_is_classed_server() {
+    let mut e = Env::new("listen");
+    let c = e.task("tlisten", &fx("listen"));
+    e.samples(4);
+    let s = e.state_of("tlisten");
+    assert!(s.contains("idle") && s.contains("server"), "state {s}");
+    reap(c);
+}
+
+// The poll-loop waiter is idle (its own CPU is polling); when its producer exits
+// without writing the line, the wait cannot arrive, reported at once.
+#[test]
+fn dead_producer_means_cannot_arrive() {
+    let mut e = Env::new("ingest");
+    let p = e.task("tingest", &fx("ingest"));
+    let w = e.task(
+        "twait",
+        "until grep -q 'INGEST DONE' logs/ingest.log; do sleep 2; done",
+    );
+    e.main_waits_on(&["twait"]);
+    // While the producer runs, the log has a writer: not cannot-arrive.
+    e.samples(3);
+    assert!(!e.state_of("twait").contains("cannot"));
+    let out = e.stale_until(40, |o| o.contains("cannot-arrive"));
+    assert!(out.contains("twait"), "{out}");
+    assert!(out.contains("no process has logs/ingest.log open for writing"));
+    assert!(out.contains("it is a wait, not work"), "{out}");
+    // Its polling is not activity: under the floor, or (over these short
+    // test windows, where process starts weigh more) not counted.
+    assert!(
+        out.contains("under the 1 % floor") || out.contains("a wait's own polling, not counted"),
+        "{out}"
+    );
+    assert!(!out.contains("active in the last sample"), "{out}");
+    reap(p);
+    reap(w);
+}
+
+// Each stall shape gets the right check-in and the right narrower hint.
+#[test]
+fn stall_shapes_get_their_hints() {
+    let mut e = Env::new("shapes");
+    let t = e.task("ttest", &fx("test"));
+    let b = e.task("tbuild", &fx("build"));
+    let s = e.task("tserve", &fx("serve"));
+    e.main_waits_on(&["ttest", "tbuild", "tserve"]);
+    let out = e.stale_until(60, |o| o.matches("waited-on-and-idle").count() >= 3);
+    let block = |id: &str| -> String {
+        out.split("\nvigil: ")
+            .find(|b| b.starts_with(id) || b.starts_with(&format!("vigil: {id}")))
+            .unwrap_or_else(|| panic!("no block for {id} in\n{out}"))
+            .to_string()
+    };
+    assert!(
+        block("ttest").contains("already holds a final summary"),
+        "{out}"
+    );
+    assert!(
+        block("tbuild").contains("stopped after making progress"),
+        "{out}"
+    );
+    assert!(block("tserve").contains("never said it was ready"), "{out}");
+    reap(t);
+    reap(b);
+    reap(s);
+}
+
+// Identity: a changed start time refuses the kill.
+#[test]
+fn identity_change_refuses_kill() {
+    let mut e = Env::new("identity");
+    let c = e.task("tid", &fx("stubborn"));
+    e.samples(1);
+    let st = e.store();
+    let mut g = Group::load(&st, "tid").expect("registered");
+    assert!(g.pgid > 0, "resolved");
+    for m in &mut g.members {
+        if m.pid == g.pgid {
+            m.start_us += 1;
+        }
+    }
+    g.save(&st).unwrap();
+    let (code, _, err) = e.vigil(&["kill", "tid"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("identity changed"), "{err}");
+    assert!(alive(c.id() as i32));
+    reap(c);
+}
+
+// Unmarked is not killed without --unowned.
+#[test]
+fn unmarked_needs_unowned() {
+    let mut e = Env::new("unmarked");
+    let c = e.task("tun", &fx("stubborn"));
+    e.samples(1);
+    let st = e.store();
+    let mut g = Group::load(&st, "tun").unwrap();
+    g.class = "unmarked".into();
+    g.session.clear();
+    g.save(&st).unwrap();
+    let (code, _, err) = e.vigil(&["kill", "tun"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("--unowned"), "{err}");
+    assert!(alive(c.id() as i32));
+    let (code, out, err) = e.vigil(&["kill", "tun", "--unowned"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!alive(c.id() as i32));
+    let text = std::fs::read_to_string(e.output_path("tun")).unwrap();
+    assert!(text.contains("not attributed to any session"), "{text}");
+    reap(c);
+}
+
+// Kill escalates past an ignored TERM, announces, and proves the group gone.
+#[test]
+fn kill_escalates_and_proves() {
+    let mut e = Env::new("kill");
+    let c = e.task("tstub", &fx("stubborn"));
+    e.samples(1);
+    let (code, out, err) = e.vigil(&["kill", "tstub", "--reason", "test"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("killed tstub"), "{out}");
+    assert!(!alive(c.id() as i32));
+    let text = std::fs::read_to_string(e.output_path("tstub")).unwrap();
+    assert!(
+        text.contains("[vigil] killed at") && text.contains("on user's request: test"),
+        "{text}"
+    );
+    assert_eq!(e.state_of("tstub"), "gone");
+    reap(c);
+}
+
+// Section 9: an hour after the session ended, leftovers are killed unless
+// kept; a kept group is never touched.
+#[test]
+fn session_ended_rule_spares_kept() {
+    let mut e = Env::new("ended");
+    let a = e.task("told1", &fx("stubborn"));
+    let b = e.task("told2", &fx("stubborn"));
+    e.samples(1);
+    let st = e.store();
+    let mut s = Session::load(&st, &e.sid).unwrap();
+    s.ended = vigil::store::now() - 2 * 3600;
+    s.save(&st).unwrap();
+    e.vigil(&["keep", "told2"]);
+    let (code, out, _) = e.vigil(&["watch", "--once"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("session-ended rule"), "{out}");
+    assert!(out.contains("killed told1"), "{out}");
+    assert!(!out.contains("told2"), "{out}");
+    assert!(!alive(a.id() as i32));
+    assert!(alive(b.id() as i32));
+    reap(a);
+    reap(b);
+}
+
+// A child detached by a returned call is registered, and killed through its
+// process group after it was re-parented to launchd.
+#[test]
+fn detached_children_are_registered_and_killable() {
+    let mut e = Env::new("detached");
+    let cmd = &format!("{} > serve.log 2>&1 &", fx("serve"));
+    let rest = format!(
+        ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-d\",\"tool_input\":{{\"command\":{}}}",
+        json_str(cmd)
+    );
+    e.hook("pre-tool", &e.base_json("PreToolUse", &rest));
+    let mut sh = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(&e.dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir().display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = sh.id() as i32;
+    e.pgids.push(pgid);
+    sh.wait().unwrap();
+    pause(300);
+    let post = format!("{rest},\"tool_response\":{{\"stdout\":\"\"}}");
+    e.hook("post-tool", &e.base_json("PostToolUse", &post));
+    let (_, out, _) = e.vigil(&["list", "--json"]);
+    assert!(
+        out.contains("\"class\":\"detached\""),
+        "not registered:\n{out}"
+    );
+    let v = vigil::json::parse(&out).unwrap();
+    let id = v.get("groups").unwrap().as_array().unwrap()[0]
+        .get("id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let g = Group::load(&e.store(), &id).unwrap();
+    assert_eq!(g.pgid, pgid);
+    let child = g.members[0].pid;
+    assert_eq!(vigil::sys::info(child).unwrap().ppid, 1, "re-parented");
+    let (code, out, err) = e.vigil(&["kill", &id]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!alive(child));
+}
+
+// `vigil watch` is silent while busy, and exits with the check-in when the
+// pair goes idle.
+#[test]
+fn watch_is_silent_while_busy_then_checks_in() {
+    let mut e = Env::new("watch");
+    let busy = e.task("wbusy", &fx("busy"));
+    e.main_waits_on(&["wbusy"]);
+    let mut w = e
+        .cmd()
+        .args(["watch", "--session", &e.sid])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pause(5000);
+    assert!(w.try_wait().unwrap().is_none(), "watch exited while busy");
+    // A second watcher for the same session refuses at once.
+    let (code, _, _) = e.vigil(&["watch", "--session", &e.sid]);
+    assert_eq!(code, 1);
+    let idle = e.task("widle", &fx("stubborn"));
+    e.main_waits_on(&["wbusy", "widle"]);
+    let end = Instant::now() + Duration::from_secs(30);
+    while w.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "watch did not check in");
+        pause(250);
+    }
+    let out = w.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("vigil check-in"), "{text}");
+    assert!(text.contains("widle"), "{text}");
+    assert!(!text.contains("vigil: wbusy"), "{text}");
+    assert!(text.contains("vigil watch --session"), "{text}");
+    reap(busy);
+    reap(idle);
+}
+
+// The scan finds a task shell by its output file when no hook registered it.
+#[test]
+fn scan_finds_unregistered_task_shells() {
+    let e = Env::new("scan");
+    let out = e.output_path("tscan");
+    let f = std::fs::File::create(&out).unwrap();
+    let mut c = Command::new(bin_dir().join("stubborn"))
+        .current_dir(&e.dir)
+        .stdout(f.try_clone().unwrap())
+        .stderr(f)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    pause(200);
+    let (code, text, _) = e.vigil(&["scan"]);
+    assert_eq!(code, 0);
+    assert!(text.contains("tscan (task, session sess-sca"), "{text}");
+    let g = Group::load(&e.store(), "tscan").unwrap();
+    assert_eq!(g.pgid, c.id() as i32);
+    assert_eq!(g.session, e.sid);
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+// Adversarial run, 6 Dec: a producer that appends with `>>` holds the file
+// open only for an instant; its waiter must not be called cannot-arrive
+// while the file keeps changing.
+#[test]
+fn append_producer_is_not_cannot_arrive() {
+    let mut e = Env::new("append");
+    let p = e.task(
+        "tprod",
+        "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do echo row $i >> rows.log; sleep 0.5; done; echo LOAD DONE >> rows.log",
+    );
+    let w = e.task(
+        "twaitp",
+        "until grep -q 'LOAD DONE' rows.log; do sleep 1; done",
+    );
+    e.main_waits_on(&["twaitp"]);
+    for _ in 0..7 {
+        let (_, out, _) = e.vigil(&["stale"]);
+        assert!(!out.contains("cannot-arrive"), "{out}");
+        pause(1100);
+    }
+    reap(p);
+    reap(w);
+}
+
+// Adversarial run, 6 Dec: a process that writes only its own log file (fd 3,
+// stdout untouched) is busy.
+#[test]
+fn own_log_writer_is_busy() {
+    let mut e = Env::new("ownlog");
+    let c = e.task(
+        "tlog",
+        "exec 3>>own.log; while true; do echo tick >&3; sleep 0.4; done",
+    );
+    e.main_waits_on(&["tlog"]);
+    e.samples(4);
+    assert!(
+        e.state_of("tlog").starts_with("busy"),
+        "{}",
+        e.state_of("tlog")
+    );
+    let (_, out, _) = e.vigil(&["stale"]);
+    assert!(!out.contains("tlog"), "{out}");
+    reap(c);
+}
+
+// Adversarial run, 6 Dec: the parent waits silently while its child does the
+// work in a new session (`setsid`); the parent is busy by proxy once the
+// scan has found the child through the shared output file.
+#[test]
+fn work_in_a_setsid_child_keeps_the_parent_busy() {
+    let mut e = Env::new("setsid");
+    let script = format!(
+        "perl -MPOSIX -e 'my $p = fork(); if ($p == 0) {{ POSIX::setsid(); exec(\"{}\") }} waitpid($p, 0)'",
+        fx("spin")
+    );
+    let c = e.task("tparent", &script);
+    e.main_waits_on(&["tparent"]);
+    for _ in 0..6 {
+        let (_, out, _) = e.vigil(&["stale"]);
+        assert!(!out.contains("vigil: tparent"), "{out}");
+        pause(1100);
+    }
+    let (_, list, _) = e.vigil(&["list"]);
+    assert!(list.contains("detached"), "child not found:\n{list}");
+    // Only this scenario's groups: the scan also registers other sessions'
+    // tasks on this machine, which a test must never touch.
+    for g in vigil::model::Group::all(&e.store()) {
+        if g.session == e.sid && g.pgid > 1 {
+            e.pgids.push(g.pgid);
+        }
+    }
+    reap(c);
+}
+
+// Adversarial run, 6 Dec: a group holding a process that looks like Claude
+// Code (a decoy named `claude`) is never signalled, even when asked.
+#[test]
+fn a_claude_process_is_never_killed() {
+    let mut e = Env::new("decoy");
+    let decoy = e.dir.parent().unwrap().join("decoybin");
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::fs::copy(bin_dir().join("stubborn"), decoy.join("claude")).unwrap();
+    let c = e.task("tdecoy", &decoy.join("claude").display().to_string());
+    e.samples(1);
+    let (code, _, err) = e.vigil(&["kill", "tdecoy", "--unowned"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("Claude Code"), "{err}");
+    assert!(alive(c.id() as i32));
+    reap(c);
+}
+
+// Attended run, 6 Dec: the watcher's rescan before a check-in registered
+// other sessions' tasks. It stays within its session.
+#[test]
+fn watch_rescan_stays_in_its_session() {
+    let mut e = Env::new("rescan");
+    let foreign_dir = e
+        .dir
+        .parent()
+        .unwrap()
+        .join("claude-501/project/other-session/tasks");
+    std::fs::create_dir_all(&foreign_dir).unwrap();
+    let f = std::fs::File::create(foreign_dir.join("tforeign.output")).unwrap();
+    let mut foreign = Command::new(bin_dir().join("stubborn"))
+        .stdout(f.try_clone().unwrap())
+        .stderr(f)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    e.pgids.push(foreign.id() as i32);
+    let c = e.task("tmine", &fx("stubborn"));
+    e.main_waits_on(&["tmine"]);
+    e.samples(3);
+    let (_, out, _) = e.vigil(&["watch", "--session", &e.sid.clone(), "--once"]);
+    assert!(out.contains("tmine"), "{out}");
+    assert!(
+        Group::load(&e.store(), "tforeign").is_none(),
+        "another session's task was registered"
+    );
+    let _ = foreign.kill();
+    let _ = foreign.wait();
+    reap(c);
+}
+
+// Attended run, 6 Dec: a check-in the watcher delivered came again through
+// the hook once the agent was active (as past-expected instead of a pair).
+#[test]
+fn a_check_in_is_delivered_once_across_channels() {
+    let mut e = Env::new("once");
+    let c = e.task("tonce", &fx("stubborn"));
+    e.main_waits_on(&["tonce"]);
+    e.vigil(&["expect", "tonce", "1"]);
+    e.samples(3);
+    let (_, out, _) = e.vigil(&["watch", "--session", &e.sid.clone(), "--once"]);
+    assert!(out.contains("past the 1s you expected"), "{out}");
+    // The watcher's notification wakes the agent: it is active again, no
+    // watcher runs, and the hook's own check-in is not throttled.
+    e.store()
+        .remove("throttle", &format!("hookcheck-{}", e.sid));
+    let prompt = ",\"prompt\":\"<task-notification><task-id>bwatch</task-id><status>completed</status></task-notification>\"";
+    let ctx = e.hook("prompt-submit", &e.base_json("UserPromptSubmit", prompt));
+    assert!(!ctx.contains("tonce"), "delivered twice: {ctx}");
+    reap(c);
+}

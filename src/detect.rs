@@ -1,0 +1,534 @@
+//! Which check-ins are due (SPEC.md section 5), from the stored records and
+//! the last samples. Nothing here signals a process.
+
+use crate::activity;
+use crate::json::Value;
+use crate::model::{fmt_duration, Activity, Decision, Group, Session, Waiter};
+use crate::procs::Snapshot;
+use crate::shell;
+use crate::store::{self, Store};
+use crate::sys;
+use std::path::Path;
+
+/// Idle samples (30 s apart) before a waited-on group with no expectation is
+/// brought to the main agent: one minute.
+pub const PAIR_IDLE_SAMPLES: u64 = 2;
+/// Owned groups nobody waits on are reviewed after this long idle (maintainer's decision, 6 Dec).
+pub const LEFTOVER_REVIEW_SECS: u64 = 45 * 60;
+/// Groups of an ended session are killed this long after it ended (section 9).
+pub const SESSION_ENDED_KILL_SECS: u64 = 60 * 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// The waiter waits for something no process can produce.
+    CannotArrive,
+    /// An agent waits on a group that has gone idle.
+    PairIdle,
+    /// Past the agent's own expectation and idle.
+    PastExpected,
+    /// Owned, nobody waiting, idle for the review period.
+    Leftover,
+    /// Still running from a session that has ended.
+    PreviousSession,
+    /// Idle, not yet due a check-in (shown by `vigil stale` and `show`).
+    Idle,
+    /// Busy (shown by `vigil show` only).
+    Busy,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::CannotArrive => "cannot-arrive",
+            Kind::PairIdle => "waited-on-and-idle",
+            Kind::PastExpected => "past-expected-and-idle",
+            Kind::Leftover => "leftover-review",
+            Kind::PreviousSession => "previous-session",
+            Kind::Idle => "idle",
+            Kind::Busy => "busy",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub kind: Kind,
+    pub group: Group,
+    pub activity: Activity,
+    pub decision: Decision,
+    /// Agents waiting on it, as `main` or `<type> <id>`.
+    pub waiters: Vec<String>,
+    pub reason: String,
+    /// What makes this finding new: told once per key.
+    pub key: String,
+}
+
+/// Which groups a caller looks at.
+#[derive(Debug, Clone, Default)]
+pub struct Scope {
+    /// Only this session's groups, plus ended sessions' leftovers in the same
+    /// project.
+    pub session: Option<String>,
+    /// Also return findings already told (`vigil stale`): a read, not a
+    /// delivery.
+    pub include_told: bool,
+}
+
+/// Is the session still running? Records `ended` the first time it is seen
+/// gone.
+pub fn session_alive(st: &Store, id: &str, now: u64) -> bool {
+    let Some(mut s) = Session::load(st, id) else {
+        return true;
+    };
+    if s.ended > 0 {
+        return false;
+    }
+    if s.claude_pid > 0 {
+        let same = sys::info(s.claude_pid)
+            .is_some_and(|p| s.claude_start_us == 0 || p.start_us == s.claude_start_us);
+        if !same {
+            s.ended = now;
+            let _ = s.save(st);
+            return false;
+        }
+    }
+    true
+}
+
+/// For a group with no session record (found by a scan): treat the session
+/// as ended once the group is orphaned and its output file was deleted
+/// (Claude Code removes a session's task files when it ends).
+fn note_unknown_session_end(st: &Store, g: &Group, a: &Activity, now: u64) {
+    if g.session.is_empty() || !store::safe_name(&g.session) {
+        return;
+    }
+    if Session::load(st, &g.session).is_none() && a.orphaned && a.output_unlinked {
+        let s = Session {
+            id: g.session.clone(),
+            project: g.project.clone(),
+            ended: now,
+            ..Session::default()
+        };
+        let _ = s.save(st);
+    }
+}
+
+pub fn waiters_of(st: &Store, g: &Group) -> Vec<String> {
+    if g.session.is_empty() {
+        return Vec::new();
+    }
+    let ws = Waiter::of_session(st, &g.session);
+    let name = |w: &Waiter| {
+        if w.agent == "main" {
+            "main".to_string()
+        } else {
+            format!("{} {}", w.agent_type, w.agent)
+        }
+    };
+    let mut out: Vec<String> = ws
+        .iter()
+        .filter(|w| w.stopped_at > 0 && w.waiting_on.iter().any(|t| *t == g.id))
+        .map(name)
+        .collect();
+    // The main agent waiting on the sub-agent that owns this group waits on
+    // it too (investigation i2: main -> sub-agent -> dead watcher).
+    if g.agent != "main" && !g.agent.is_empty() {
+        for w in &ws {
+            if w.stopped_at > 0 && w.waiting_on.iter().any(|t| *t == g.agent) {
+                let n = format!("{} (through {} {})", name(w), g.agent_type, g.agent);
+                if !out.contains(&n) {
+                    out.push(n);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn told(st: &Store, key: &str) -> bool {
+    st.read("told", &crate::model::argv_hash(&[key.to_string()]))
+        .is_some()
+}
+
+/// Remember that a finding was delivered, so it is not repeated.
+pub fn mark_told(st: &Store, key: &str, now: u64) {
+    let _ = st.write(
+        "told",
+        &crate::model::argv_hash(&[key.to_string()]),
+        &Value::obj(vec![("key", Value::str(key)), ("at", Value::uint(now))]),
+    );
+}
+
+/// Another live group writes to the same output and is busy.
+pub fn busy_relative(st: &Store, g: &Group, a: &Activity) -> bool {
+    let mine: Vec<&str> = std::iter::once(g.output.as_str())
+        .filter(|p| !p.is_empty())
+        .chain(
+            a.outputs
+                .iter()
+                .filter_map(|e| e.rsplit_once('=').map(|(p, _)| p)),
+        )
+        .collect();
+    if mine.is_empty() {
+        return false;
+    }
+    Group::all(st).iter().any(|o| {
+        if o.id == g.id || o.kind == "monitor" {
+            return false;
+        }
+        let oa = Activity::load(st, &o.id);
+        oa.gone_at == 0
+            && oa.sampled_at > 0
+            && oa.idle_samples == 0
+            && (mine.contains(&o.output.as_str())
+                || oa
+                    .outputs
+                    .iter()
+                    .filter_map(|e| e.rsplit_once('=').map(|(p, _)| p))
+                    .any(|p| mine.contains(&p)))
+    })
+}
+
+/// Another live group of the same session is busy: it may be the producer,
+/// even if it writes the awaited file only now and then (`echo ... >> log`).
+pub fn others_busy(st: &Store, g: &Group) -> bool {
+    if g.session.is_empty() {
+        return false;
+    }
+    Group::all(st).iter().any(|o| {
+        if o.id == g.id || o.session != g.session || o.kind == "monitor" {
+            return false;
+        }
+        let a = Activity::load(st, &o.id);
+        a.gone_at == 0 && a.sampled_at > 0 && a.idle_samples == 0
+    })
+}
+
+/// Why this group's file wait cannot complete, if it cannot: the pattern is
+/// absent, nobody holds the file open for writing, the file has been still
+/// for two sample periods, and no other group of its session is busy
+/// (adversarial run, 6 Dec: an append-only producer was taken for dead).
+pub fn cannot_arrive_for(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Option<String> {
+    if others_busy(st, g) {
+        return None;
+    }
+    cannot_arrive(&g.command, &g.project, snap, g.registered, now)
+}
+
+/// Why a file wait cannot complete, if it cannot. `since` is when the
+/// waiter started (a file that does not exist yet is judged from then).
+pub fn cannot_arrive(
+    cmd: &str,
+    cwd: &str,
+    snap: &Snapshot,
+    since: u64,
+    now: u64,
+) -> Option<String> {
+    let still = 2 * activity::sample_secs();
+    let fw = shell::file_wait(cmd)?;
+    if !fw.pattern.is_empty() && !shell::literal(&fw.pattern) {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    for f in &fw.files {
+        let p = if Path::new(f).is_absolute() || cwd.is_empty() {
+            Path::new(f).to_path_buf()
+        } else {
+            Path::new(cwd).join(f)
+        };
+        let full = std::fs::canonicalize(&p).unwrap_or(p.clone());
+        let full_s = full.to_string_lossy().into_owned();
+        if fw.pattern.is_empty() {
+            // A file-exists wait: only "cannot" if nothing could create it,
+            // which a scan cannot prove. Not judged.
+            return None;
+        }
+        if let Ok(text) = std::fs::read(&full) {
+            if String::from_utf8_lossy(&text).contains(&fw.pattern) {
+                return None; // already there: the waiter will see it
+            }
+        }
+        let changed = std::fs::metadata(&full)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(since);
+        if now.saturating_sub(changed) < still {
+            return None; // written to (or waited on) too recently to judge
+        }
+        let writers: Vec<i32> = crate::procs::holders(snap, &full_s)
+            .into_iter()
+            .filter(|(_, w)| *w)
+            .map(|(p, _)| p)
+            .collect();
+        if !writers.is_empty() {
+            return None;
+        }
+        reasons.push(format!("no process has {f} open for writing"));
+    }
+    if reasons.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "waiting for \"{}\" in {}; it is not there and {}",
+        fw.pattern,
+        fw.files.join(", "),
+        reasons.join("; ")
+    ))
+}
+
+/// Due check-ins for the scope. Groups are sampled first by the caller.
+pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) -> Vec<Finding> {
+    let mut out = Vec::new();
+    let current_project = scope
+        .session
+        .as_ref()
+        .and_then(|s| Session::load(st, s))
+        .map(|s| s.project);
+    for g in Group::all(st) {
+        let a = Activity::load(st, &g.id);
+        if g.kind == "monitor" {
+            // A Monitor is a waiter: judged on what it waits for, until its
+            // deadline or its notification.
+            let done = !g.finished.is_empty() || (g.expires > 0 && now >= g.expires);
+            let ours = scope.session.as_ref().is_none_or(|s| *s == g.session);
+            if done || !ours {
+                continue;
+            }
+            if let Some(snap) = snap {
+                if let Some(why) = cannot_arrive_for(st, &g, snap, now) {
+                    let key = format!("cannot@{}", g.id);
+                    if scope.include_told || !told(st, &key) {
+                        let owner = if g.agent == "main" {
+                            "main".to_string()
+                        } else {
+                            format!("{} {}", g.agent_type, g.agent)
+                        };
+                        out.push(Finding {
+                            kind: Kind::CannotArrive,
+                            activity: Activity::load(st, &g.id),
+                            decision: Decision::load(st, &g.id),
+                            waiters: vec![format!("{owner} (through this Monitor)")],
+                            reason: why,
+                            key,
+                            group: g.clone(),
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        if a.gone_at > 0 || a.sampled_at == 0 {
+            continue;
+        }
+        note_unknown_session_end(st, &g, &a, now);
+        let ours = scope.session.as_ref().is_none_or(|s| *s == g.session);
+        let alive = session_alive(st, &g.session, now);
+        let same_project = current_project
+            .as_ref()
+            .is_some_and(|p| !p.is_empty() && *p == g.project);
+        if !ours && (!same_project || alive) {
+            continue;
+        }
+        let d = Decision::load(st, &g.id);
+        if d.kept(now) || d.snoozed(now) {
+            continue;
+        }
+        // Busy by proxy: a group sharing its output (a child that left with
+        // `setsid`, found by a scan) is busy, so the work goes on. Bytes on
+        // an open connection are measured only here, when it would be
+        // reported (adversarial run, 6 Dec: a slow download read idle).
+        let mut a = a;
+        if ours
+            && a.idle_samples > 0
+            && (busy_relative(st, &g, &a)
+                || (snap.is_some() && activity::network_active(st, &mut a, now)))
+        {
+            continue;
+        }
+        let waiters = waiters_of(st, &g);
+        let mk = |kind: Kind, reason: String, key: String| Finding {
+            kind,
+            group: g.clone(),
+            activity: a.clone(),
+            decision: d.clone(),
+            waiters: waiters.clone(),
+            reason,
+            key,
+        };
+
+        // A previous session's group, seen from a new session: listed once.
+        if !ours {
+            let key = format!(
+                "previous@{}@{}",
+                scope.session.clone().unwrap_or_default(),
+                g.id
+            );
+            if scope.include_told || !told(st, &key) {
+                out.push(mk(
+                    Kind::PreviousSession,
+                    format!(
+                        "its session {} has ended; it is still running",
+                        short(&g.session)
+                    ),
+                    key,
+                ));
+            }
+            continue;
+        }
+
+        // The waiting group's own command cannot complete.
+        if let Some(snap) = snap.filter(|_| shell::is_wait(&g.command)) {
+            if let Some(why) = cannot_arrive_for(st, &g, snap, now) {
+                let key = format!("cannot@{}", g.id);
+                if scope.include_told || !told(st, &key) {
+                    out.push(mk(Kind::CannotArrive, why, key));
+                }
+                continue;
+            }
+        }
+        if a.idle_samples == 0 {
+            continue; // busy: quiet
+        }
+
+        let running = now.saturating_sub(g.registered);
+        let server = !a.listening.is_empty();
+        if !waiters.is_empty() {
+            let due = if d.expect_secs > 0 {
+                running >= d.expect_secs && a.idle_samples >= PAIR_IDLE_SAMPLES
+            } else {
+                a.idle_samples >= PAIR_IDLE_SAMPLES
+            };
+            if due {
+                let key = format!("idle@{}@{}@{}", g.id, a.last_active, d.expect_secs);
+                if scope.include_told || !told(st, &key) {
+                    let why = if d.expect_secs > 0 {
+                        format!(
+                            "running {}, past the {} you expected, and idle {}",
+                            fmt_duration(running),
+                            fmt_duration(d.expect_secs),
+                            fmt_duration(a.idle_for(now))
+                        )
+                    } else {
+                        format!("waited on, and idle {}", fmt_duration(a.idle_for(now)))
+                    };
+                    out.push(mk(Kind::PairIdle, why, key));
+                }
+            }
+            continue;
+        }
+        if d.expect_secs > 0 && running >= d.expect_secs && a.idle_samples >= PAIR_IDLE_SAMPLES {
+            let key = format!("idle@{}@{}@{}", g.id, a.last_active, d.expect_secs);
+            if scope.include_told || !told(st, &key) {
+                out.push(mk(
+                    Kind::PastExpected,
+                    format!(
+                        "running {}, past the {} you expected, and idle {}",
+                        fmt_duration(running),
+                        fmt_duration(d.expect_secs),
+                        fmt_duration(a.idle_for(now))
+                    ),
+                    key,
+                ));
+            }
+            continue;
+        }
+        if server && alive {
+            continue; // a server is quiet on purpose while its session lives
+        }
+        let idle = a.idle_for(now);
+        if g.owned() && idle >= LEFTOVER_REVIEW_SECS {
+            let round = idle / LEFTOVER_REVIEW_SECS;
+            let key = format!("leftover@{}@{}@{}", g.id, a.last_active, round);
+            if scope.include_told || !told(st, &key) {
+                out.push(mk(
+                    Kind::Leftover,
+                    format!(
+                        "nobody is waiting on it and it has been idle {}",
+                        fmt_duration(idle)
+                    ),
+                    key,
+                ));
+            }
+        }
+    }
+    out.sort_by_key(|f| (f.kind as u8, f.group.registered));
+    out
+}
+
+/// Groups of sessions that ended at least an hour ago, still running, not
+/// kept (SPEC.md section 9). Returns (group, minutes since the session ended).
+pub fn session_ended_due(st: &Store, now: u64) -> Vec<(Group, u64)> {
+    let mut out = Vec::new();
+    for g in Group::all(st) {
+        if !g.owned() {
+            continue;
+        }
+        let a = Activity::load(st, &g.id);
+        if a.gone_at > 0 || a.sampled_at == 0 {
+            continue;
+        }
+        if session_alive(st, &g.session, now) {
+            continue;
+        }
+        let Some(s) = Session::load(st, &g.session) else {
+            continue;
+        };
+        if s.ended == 0 || now.saturating_sub(s.ended) < SESSION_ENDED_KILL_SECS {
+            continue;
+        }
+        if Decision::load(st, &g.id).kept(now) {
+            continue;
+        }
+        out.push((g, now.saturating_sub(s.ended) / 60));
+    }
+    out
+}
+
+pub fn short(id: &str) -> &str {
+    let end = id.char_indices().nth(8).map(|(i, _)| i).unwrap_or(id.len());
+    &id[..end]
+}
+
+/// Sample every group still running. Returns the snapshot used.
+pub fn sample_all(st: &Store, now: u64) -> std::io::Result<Snapshot> {
+    let snap = Snapshot::take()?;
+    for mut g in Group::all(st) {
+        if g.kind == "monitor" {
+            continue;
+        }
+        if g.pgid == 0 {
+            if activity::resolve(&mut g, &snap) {
+                let _ = g.save(st);
+            } else {
+                unresolved(st, &g, now);
+                continue;
+            }
+        }
+        activity::sample(st, &g, &snap, now);
+    }
+    Ok(snap)
+}
+
+/// Grace for a task whose process group is not found yet, seconds.
+pub const RESOLVE_GRACE_SECS: u64 = 60;
+
+/// A task shell holds its output file open for its whole life. If no
+/// process holds it after the grace (or the task already finished), the
+/// task is gone; stop looking for it.
+fn unresolved(st: &Store, g: &Group, now: u64) {
+    let mut a = Activity::load(st, &g.id);
+    if a.gone_at > 0 {
+        return;
+    }
+    if !g.finished.is_empty() || now.saturating_sub(g.registered) >= RESOLVE_GRACE_SECS {
+        a.gone_at = now;
+        let _ = a.save(st);
+    }
+}
+
+/// Whether `pid` with `start_us` is still the same process.
+pub fn same_process(pid: i32, start_us: u64) -> bool {
+    sys::info(pid).is_some_and(|p| p.start_us == start_us)
+}

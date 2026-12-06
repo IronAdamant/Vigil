@@ -1,0 +1,270 @@
+# Vigil — spec (milestone 2)
+
+**Frozen 6 December 2026** (draft 1, confirmed by the maintainer). Built on `Investigation - Milestone 1.md` and the maintainer's decisions recorded there. Changes from here go through this file, with the date and the reason.
+
+Confirmed by the maintainer on freezing:
+1. "Vigil doesn't decide on its own" replaces the 11:25 automatic kill while a main agent exists: kills happen when the main agent asks.
+2. The section 9 rule (kill 60 minutes after the session ended) runs without asking, because no one is left to ask. A setting, on by default.
+3. A pair with no expectation is brought to the main agent after 1 minute idle, as a question only.
+4. `vigil watch` is tested in milestone 3. The maintainer's framing: like a cron job that tells the main agent what is there, so Claude (and others) can check on what's up.
+
+## 1. What Vigil is
+
+**A tool and monitor for the main agent.** It watches processes, measures whether they are doing anything, notices who is waiting on them, and makes sure the main agent looks at each one when it matters. **It does not decide.** The main agent decides how long a task should take, whether it is stuck, and whether to keep it, kill it or respawn it narrower. Vigil carries out a kill the agent asked for, safely, and announces it.
+
+Why: the agents can already judge this well (every agent that was woken and shown the state judged it correctly in the repros). What fails is that they don't check. Vigil is the check.
+
+**Roles**
+
+| | Vigil | Main agent |
+|---|---|---|
+| Measure activity, keep the idle clock | yes | |
+| Detect the waiter-plus-watcher pair, and "cannot arrive" | yes | |
+| Bring a finding with its evidence to the agent, at the right moment | yes | |
+| Expected duration of a task | records it | **decides** |
+| Stuck or not; keep, kill, respawn | records it | **decides** |
+| Kill: identity check, announce, signal the group, prove it is gone | **executes** | asks for it |
+| Respawn narrower | suggests the narrower form | **runs it** with its own Bash tool |
+| A process whose session has ended | applies the user's rules (section 9) | |
+
+Standalone (no agent at all), a human at a terminal plays the main agent's part: `vigil list`, `vigil stale`, `vigil kill`.
+
+## 2. Terms
+
+- **Process group**: the unit Vigil watches and kills. Claude Code runs every Bash call as its own session and process-group leader; background children stay in that group unless they call `setsid`.
+- **Task**: a process group Claude Code started for a Bash call, known by its task id and output file `<tmp>/claude-<uid>/<project-slug>/<session-id>/tasks/<task-id>.output`. Also a Monitor (no process group of its own that matters; it is watched as a waiter).
+- **Session**: a Claude Code session id. **Alive** while its Claude process runs.
+- **Owner**: agent (main, or a sub-agent id and type) plus session, plus a purpose (the Bash `description`).
+- **Classes**
+  - `task`: a Claude Code task (owned).
+  - `detached`: a child an agent detached with `&`, `nohup` or `disown` inside a call that has returned (owned; maintainer, 6 Dec).
+  - `server`: any owned group holding a listening socket.
+  - `unmarked`: found by a scan, no owner record.
+  - `kept`: the agent or user said keep. Overrides the others for every automatic step.
+- **Waiter**: an agent waiting on a task. Known from the hooks: it stopped with that task in `background_tasks` as running, or it is inside a Bash call whose command is a wait (until-loop, `wait`, `tail -F | grep`, `sleep` loop) that has not returned.
+- **Pair**: a waiter plus the thing it waits on, when that thing is idle or cannot produce what is awaited.
+
+## 3. Identity
+
+Recorded at registration and checked immediately before any signal:
+
+- pid, process-group id, uid, start time (macOS `proc_start_abstime`; Linux `/proc/<pid>/stat` field 22; Windows creation time), argv hash, and the output-file path when there is one.
+- A kill goes ahead only if the group leader (or, if the leader is gone, every recorded member still alive) matches on all of these. Any mismatch: no signal, and the finding says "identity changed, not killed".
+- Never signalled, whatever is asked: a group containing a Claude Code process, Vigil itself, the shell of a live foreground call in a live session, or a process of another user.
+
+## 4. Activity and idle
+
+Sampled **every 30 s** per watched group, and on exit wake-ups (kqueue `NOTE_EXIT` / `pidfd` / job object). No tight loops; no process start per sample.
+
+A group is **active** in a sample window if any of:
+
+| Signal | Active when |
+|---|---|
+| Output | a regular file at fd 1 or 2 of any member grew |
+| CPU | user+system time of the group, reaped children included, is **≥ 1 % of one core** over the window |
+| Files | disk bytes read or written (macOS `proc_pid_rusage`, Linux `/proc/<pid>/io`, Windows `GetProcessIoCounters`) grew |
+| Network | a new connection, or bytes moved on an existing one. A listening socket with no client is not activity |
+
+The **idle clock** is the time since the last active window. Any activity resets it. While a group is active Vigil says **nothing**.
+
+Facts recorded with the clock (shown to the agent as evidence): which signals were seen and when, the last 20 lines of output, whether the output file still exists (deleted = nobody can read it), whether the group is orphaned (parent is launchd / PID 1 / init), listening ports.
+
+**Cannot arrive** (stronger than idle), when the agent waits on:
+- a process that has exited (its task reported completion, or an exit wake-up fired), or
+- a file pattern (until-loop or `tail -F | grep` on a path) where the pattern is absent and **no live process holds that file open for writing**, or
+- a process that has been idle for the check-in period.
+
+## 5. Check-ins
+
+A check-in is Vigil putting one finding and its evidence in front of the main agent and asking for a decision. It is the core of Vigil.
+
+**When** (and only then):
+
+| Moment | Ask |
+|---|---|
+| A task starts (hook) | nothing at once. Its record is written; the agent may set an expectation now if it wants |
+| A task the agent gave an expectation for has run past it and is idle | "past what you expected and idle: stuck?" |
+| A task with no expectation goes idle while an agent waits on it (the pair) | "X is waiting on Y, Y has been idle for N min: stuck? how long should it take?" |
+| A waiter waits on something that **cannot arrive** | "cannot arrive: the producer exited at T with code C / no one writes this file" (asked at once, no idle period needed) |
+| Leftovers: owned groups with no waiter, **45 minutes** after they were last active or last reviewed (maintainer, 6 Dec) | "review: stuck or not?" all leftovers in one check-in |
+| A new session starts and processes from a previous session are still running | listed once, as a review |
+
+The idle period that turns "idle" into a check-in for the pair is **the agent's own expectation** when it gave one. When it gave none, Vigil asks at the first point where the pair is idle for **2 consecutive samples (1 minute)**, because there is nobody else to ask and the waiter cannot move. This is a question, not a kill.
+
+**Never**: a check-in about a busy group; the same finding twice without a change or the agent's re-arm time passing; a check-in to a sub-agent instead of the main agent (sub-agents are named in it, the main agent decides).
+
+**Evidence block** (fixed order, short):
+
+```
+vigil: <task id> "<purpose>" (<class>, owner <agent>, session <short id>)
+  command:   <command, first 120 chars>
+  running:   <age>; last active <N min ago> (<last signal seen>)
+  now:       output +0 B, CPU 0.0 %, disk 0 B, network none, ports <none|listening :5173>
+  waiting:   <agent> since <time> (<how: stopped with it running | inside "until grep 'INGEST DONE' logs/ingest.log">)
+  cannot arrive: <reason, if so>
+  last output: <up to 5 lines>
+  decide:    vigil expect <id> <duration> | vigil keep <id> | vigil kill <id> [--respawn-hint]
+```
+
+## 6. Decisions the agent gives
+
+Through the CLI (`vigil <verb>`) or the MCP tools (section 11); each is recorded with time and agent:
+
+- `expect <id> <duration>`: how long it should take. Vigil asks again only if it is idle past that.
+- `keep <id> [--until <time>]`: leave it; no automatic step touches it. Shown in `vigil list` as kept.
+- `kill <id>`: section 7.
+- `snooze <id> <duration>`: ask again later.
+- `release <id>`: drop a keep mark.
+
+Respawning is the agent's, with its own Bash tool, so Claude Code tracks the new task and notifies on it. Vigil's kill announcement carries the narrower form for the shape when it can tell (section 8).
+
+## 7. Kill
+
+On `vigil kill <id>` (or the session-ended rules in section 9):
+
+1. Re-check identity (section 3). Stop if it fails.
+2. Append the announcement to the task's output file if it has one, so whoever reads the output sees why: `[vigil] killed at <time> on <agent>'s request: idle <N> min (<signals>). <narrower hint>`.
+3. TERM the process group; wait 2 s; KILL what is left. Linux uses a pidfd for the leader; Windows ends the job object if Vigil made one, else each recorded member.
+4. Prove it: exit wake-ups or a re-scan. If anything survives, say so loudly with the pids (exit code non-zero).
+5. Report to the caller, and as a finding at the next hook: what was killed, its last output, and whether any waiter was on it (its Claude Code task notification wakes that waiter).
+
+`unmarked` groups are not killed unless the agent passes `--unowned`, and the announcement then says "not attributed to any session". Never silent.
+
+## 8. Narrower respawn hints
+
+Vigil recognises the shape from the command and the output; the agent decides what to do with the hint.
+
+| Shape | Recognised by | Hint |
+|---|---|---|
+| Success then hang | output has a final summary (`Tests: … passed`, `Ran all test suites`, `test result: ok`, `✓ built`) and then nothing | results above are final; if rerun, add the exit flag (`--forceExit`, `--watch=false`, `vitest run`) |
+| Watch mode | `--watch`, `-w`, `watch`, `nodemon`, `cargo watch` | run the one-shot form |
+| Hung mid-way | progress lines, then silence | rerun once with a time limit and output to a file |
+| Waiter on a dead producer | until/grep/tail waiter, producer exited | do not rerun the waiter; read the producer's exit code and last lines |
+| Server never ready | no listening socket, output stopped | rerun once with a time limit |
+
+Reverting partial edits is out of scope (investigation: no stall touched source files).
+
+## 9. When there is no main agent (session ended)
+
+The maintainer's rules, applied by Vigil because no one else is left to ask. Each is a setting, on by default:
+
+- At the next session start in the same project, the main agent gets the leftovers as a review check-in (section 5). That is the normal path.
+- If no session claims them: `server` and `detached` groups still running **60 minutes after their session ended** are killed (section 7), unless kept. `task` groups follow the same rule. `unmarked` groups are reported only.
+
+## 10. Delivery to the main agent
+
+The waiting agent receives nothing while it waits: no hook fires (except one `Notification` about 60 s in, which cannot reach the model). The one thing that wakes it is a task notification. So:
+
+- **`vigil watch --session <id>`**, run by the main agent with `run_in_background`, is silent while everything is busy and **exits with the check-in as its output** when one is due. Claude Code's completion notification wakes the main agent with that text. The agent decides, and starts `vigil watch` again. It exits on its own when the session has no watched groups left. One per session; a second one exits at once saying the first is running.
+- **Hooks** (harness layer) add the check-in as context at the main agent's next PostToolUse, UserPromptSubmit or Stop if it is active anyway, the same places the quiet heartbeat speaks. If the watcher already delivered it, the hook does not repeat it.
+- The SessionStart brief tells the main agent, in one line, to run `vigil watch` in the background when it starts background work, and the PostToolUse hook repeats that once per session the first time a background task starts while no watcher runs.
+- In headless `-p` runs Claude Code kills background commands after 10 minutes, `vigil watch` included; its kill notification also wakes the agent, which restarts it. Documented, not worked around.
+- Fallback if milestone 3 shows agents don't restart `vigil watch` reliably: a session cron (Claude Code's own scheduled prompt) that runs `vigil stale` at an interval. Cheaper to trust, but it costs a turn each time it fires, even when nothing is wrong, so it is the fallback, not the default.
+
+## 11. Interfaces
+
+**CLI** (one binary, `vigil`):
+
+- `vigil list [--all]`: watched groups: id, class, owner, age, idle for, state (busy / idle / cannot-arrive / kept), waiter.
+- `vigil stale`: only idle, cannot-arrive and leftovers, with evidence blocks.
+- `vigil show <id>`: one evidence block, full.
+- `vigil watch [--session <id>]`: section 10.
+- `vigil expect|keep|snooze|release|kill <id> …`: section 6 and 7.
+- `vigil scan`: find Claude task shells and detached children without hooks (standalone), register what can be attributed from the output path and process group.
+- `vigil hook <event>`: reads Claude Code hook JSON on stdin, writes the record, prints `{}` or hook output. Used by Mem-Harness.
+- `vigil mcp`: stdio MCP server.
+- `--json` on every read command.
+
+**MCP tools** (same core): `vigil_list`, `vigil_stale`, `vigil_show`, `vigil_expect`, `vigil_keep`, `vigil_snooze`, `vigil_release`, `vigil_kill`. `watch` is not an MCP tool (it has to run as a background task).
+
+**Ids**: the Claude Code task id when there is one (`b2fiz7q0l`); otherwise `g<pgid>-<start>` for detached and unmarked groups.
+
+## 12. Registration (harness hooks)
+
+Every hook does local file work only: no network, no CoordinationHub start, no process start except the one `ps`-free scan below.
+
+| Hook | Vigil does |
+|---|---|
+| PostToolUse, Bash, response has `backgroundTaskId` | write the task record: id, output path, command, description, agent, session, time. Resolve pids lazily (the watcher does it) |
+| PostToolUse, Bash, command contains `&`, `nohup` or `disown`, call returned | list survivors of the call's process group (one OS call), register them as `detached` |
+| PostToolUse, Monitor | record the Monitor as a waiter of its session (its command shows what it waits for) |
+| PreToolUse, Bash, command is a wait | record "agent X is inside a wait on <pattern, path>" until its PostToolUse |
+| Stop, SubagentStop | record each `running` entry of `background_tasks` as waited on by that agent; ignore helper agents with empty `agent_type` |
+| UserPromptSubmit with `<task-notification>` | mark that task finished (status, time); a waiter on a finished task with its pattern absent is "cannot arrive" |
+| SessionStart | add the leftover review and the one-line `vigil watch` instruction to the brief |
+| SessionEnd | mark the session ended (starts the section 9 clock) |
+
+All of `backgroundTaskId`, `backgroundOutputPath` and `background_tasks` are undocumented Claude Code fields (seen in 2.1.337). If one is missing, Vigil falls back to the OS view (output path in the process's fd table) and says once per session that the hook fields are missing.
+
+CoordinationHub: Vigil keeps its own table. Agent and session identity come from the hook input. A batched, session-level sync to the hub ("these groups belong to these agents") is optional and never per tool call.
+
+## 13. Storage
+
+Outside any repository (Mem-Harness rule): `$XDG_STATE_HOME/vigil` or `~/.local/state/vigil` (macOS and Linux), `%LOCALAPPDATA%\vigil` (Windows). One small file per task and per session, written in place, no locks needed (one writer per file). Records of ended sessions are removed 7 days after their last group is gone.
+
+## 14. Platform layer
+
+One small OS module (the `mh-sys` idea), std only, no crates:
+
+| Need | macOS | Linux | Windows |
+|---|---|---|---|
+| List processes, start time | `proc_listallpids`, `proc_pidinfo` | `/proc` | `CreateToolhelp32Snapshot`, `GetProcessTimes` |
+| CPU, disk bytes | `proc_pid_rusage` (Mach units × timebase) | `/proc/<pid>/stat`, `/io` | `GetProcessTimes`, `GetProcessIoCounters` |
+| fd 1/2 paths, sockets | `proc_pidinfo(PROC_PIDLISTFDS)`, `proc_pidfdinfo` | `/proc/<pid>/fd`, `/proc/net/tcp*` | output path from the hook; `GetExtendedTcpTable` |
+| Network bytes | per-connection counters via `nettop` is unprivileged but a separate binary; v1 uses connection-set changes, bytes later | `/proc/<pid>/net` + `ss` counters | `GetPerTcpConnectionEStats` (needs admin to enable: v1 uses connection-set changes) |
+| Exit wake-up | kqueue `EVFILT_PROC NOTE_EXIT` | `pidfd_open` + poll | process handle wait |
+| Signal a group | `killpg` | `killpg`, pidfd for the leader | job object if Vigil made one; else `TerminateProcess` per recorded member |
+
+macOS hides the environment of Apple binaries (`/bin/sh`, `sleep`) even from the same user, so `CLAUDE_CODE_SESSION_ID` in the environment is a hint, never required.
+
+## 15. Tests for milestone 3
+
+From the investigation fixtures (`tests/fixtures`), on all three OSes where the OS allows:
+
+- Busy means silent: the migration fixture (output every 5 s) for 15 minutes gets zero check-ins.
+- Long-running but busy is not idle: a CPU-bound group with no output stays active.
+- Idle server (bound, no client) reads idle on the network signal but is classed `server`.
+- The poll-loop waiter (`until grep; sleep 2`) reads under the CPU floor.
+- Each stall shape (test hang after success, build hung mid-way, dead producer, server never ready) produces the right check-in and the right narrower hint.
+- Cannot arrive: producer exits, waiter's file has no writer, check-in at once.
+- Identity: pid reuse (kill a fixture, start another until the pid repeats, or fake the start time) refuses the kill.
+- Unmarked is not killed without `--unowned`; a kept group is never touched by section 9.
+- Kill proves the group is gone, and reports survivors (a fixture that ignores TERM).
+- Detached children of a returned call are registered and later killed through their process group after re-parenting to launchd.
+- `vigil watch` exits with the check-in and is silent while everything is busy.
+- In attended sessions with a real agent: after a check-in wakes it, does the main agent decide and restart `vigil watch` on its own, across several check-ins in one session? Measure how often it forgets. If it does, switch delivery to the cron fallback (section 10).
+- Real workloads before freezing the CPU floor and sample period: a cargo build, a jest run, `gh run watch`.
+
+## 16. Out of scope
+
+Reverting edits; processes of other users or root; managing services the user runs outside agents (they are `unmarked` at most); replacing Claude Code's own time limits or the quiet heartbeat (Vigil builds on both).
+
+## 17. Changes made while building (milestone 3)
+
+6 December 2026, each found by the milestone 3 tests or a live run:
+
+- **A wait's own CPU is not activity** (section 4). Measured on macOS: an `until grep ...; do sleep 2; done` loop costs 0.85 % of a core over 20 s in process starts alone, and 2.5 % over 1 s windows; a `sleep 1` loop sits near 1.7 % and would never read idle. For a command Vigil recognises as a wait, CPU is shown but not counted; output, disk and network still count, and cannot-arrive is unchanged. Real workloads (cargo build, jest, `gh run watch`) are still to be measured before the floor and period are frozen.
+- **Pid reuse of a group leader is "identity changed", not "gone"** (sections 3 and 7). When the process group holds only processes Vigil never recorded, `kill` refuses with that reason instead of reporting the group already gone. Nothing is signalled either way.
+- **The argv hash is checked only when the leader's start time was not recorded** (section 3). Exec keeps the pid and start time and changes the argv (`sh -c 'exec node server.js'`), so a matching start time is the identity; a scenario test that sampled before `sh -c` exec'd its fixture was refused as "a different command".
+- **The section 9 rule runs inside `vigil watch`** (any watcher, any scope). If no watcher runs, the next session start in the project lists the leftovers, the normal path.
+- **`vigil stale` also lists idle groups not yet due a check-in** (kind `idle`), so the cron fallback (section 10) sees them. It marks nothing as told.
+- **A task whose process group is never found** within 60 s of registration, or after its notification, is treated as gone instead of being searched for on every sample.
+- **`vigil watch` stops when its session ends**, and refuses to start a second watcher for the same session (exit 1).
+- **Added**: `vigil ready [--json]` (the Mem-Harness readiness line), `vigil watch --once`, `VIGIL_SAMPLE_SECS` (a shorter sample period, for tests), and `--by WHO` on every decision.
+- **Scan**: task shells are found by their output file, and Claude Code's Bash wrapper (`zsh -c 'source <snapshot> ... eval '<command>' ...'`) is unwrapped to the agent's own command. Unmarked groups are orphaned groups running inside a folder an agent session worked in.
+
+Adversarial run on the sample projects (`cloned_sample_projects`: linux, llvm-project, llama_index, rust), 6 December 2026, at the real 30 s period. Each case below was judged wrong before the change and right after it; each has a scenario test.
+
+- **Cannot-arrive needs a still file and no busy producer** (section 4). A producer that appends with `echo ... >> log` holds the file open only for an instant, so "no process has it open for writing" was true between appends and the waiter was called cannot-arrive for 3.5 minutes while the producer was working. Now also: the file has not changed for two sample periods, and no other live group of the session is busy.
+- **Any file a member writes is output** (section 4). A process that writes only its own log (fd 3, stdout untouched) read idle for 10 minutes. Regular files open for writing count; the kill announcement still goes only to stdout or stderr, never to such a file.
+- **Busy by proxy** (section 4). A parent that waits silently while its child works in a new session (`start_new_session`, `setsid`) read idle. A group that shares an output file with a busy group is busy; before reporting anything idle, the watcher and `vigil stale` scan once for such children.
+- **Network bytes, at decision time only** (sections 4 and 14). A rate-limited download into a pipe read idle for 10 minutes. When a group with an open connection would be reported idle, `nettop` (unprivileged, macOS) measures its bytes over a second; bytes moved count as network activity. This is the only process Vigil starts, and never per sample or from a hook. `vigil list` shows such a group as "idle, open connection".
+- **Reading shell commands**: `#` comments are dropped, `<&` is one operator, and `until`, `wait`, `tail -f` and the like count only in command position. Across 1.64 million lines of shell, Makefile and YAML from the sample projects, lines read as waits fell from 787 to 197 (the rest are prose in YAML) and as detaching from 20,972 to 2,455, with no panic and no line over 20 ms.
+- Checked and unchanged: CPU-bound and `xargs`-churn workloads read busy; a cargo build reads busy throughout; 216 hostile hook inputs (path traversal ids, wrong types, deep nesting, binary) all print valid output, exit 0, write nothing outside the state folder, and take at most 0.29 s; a process named `claude` is never signalled, `--unowned` or not; the OS layer refuses process group 0, 1 and negatives.
+
+Attended runs, 6 December 2026: real interactive Claude Code sessions (2.1.337) driven through a pty, with Vigil's hooks loaded by `--settings` only, on a project whose tools are the stall fixtures.
+
+- **The main agent follows the delivery design** (section 10). In both runs it started `vigil watch --session <id>` on its own, alongside its first background work, from the session start brief. In run 2 it got four check-ins in five minutes and after each one decided (killed the test runner whose results were final, gave the build and server `expect 2m`, killed both when they passed that, gave the time-limited rerun `expect 3m`) and restarted the watcher: 4 restarts out of 4. On the fifth exit ("nothing left to watch") it rightly did not restart. The cron fallback is not needed on this evidence.
+- **One check-in, one delivery** (section 10). The watcher's exit wakes the agent; its prompt-submit hook marks the agent active, so a hook check-in in that moment saw the same stall as past-expected instead of a pair, under a different key, and delivered it again. Pair and past-expected findings now share one key per group, idle period and expectation.
+- **The watcher's rescan stays in its session**: an unscoped rescan registered other sessions' tasks.
+- **A `for` loop with `sleep` is a wait**, like `until` and `while` (an agent's own port-polling loop).

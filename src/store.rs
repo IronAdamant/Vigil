@@ -1,0 +1,196 @@
+//! Vigil's state: small JSON files outside any repository (SPEC.md section
+//! 13). Each kind of file has one writer, so no locks are needed:
+//!
+//! - `groups/<id>.json`     the watched group (hooks and scans write it)
+//! - `decisions/<id>.json`  the main agent's decisions (CLI and MCP write it)
+//! - `activity/<id>.json`   the idle clock and what was told (the sampler)
+//! - `agents/<session>/<agent>.json`  who waits on what (hooks)
+//! - `sessions/<session>.json`        session life (hooks, sampler)
+//! - `watch/<session>.lock`           the running `vigil watch`
+//!
+//! Writes go to a temporary file and are renamed into place.
+
+use crate::json::{self, Value};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Seconds since the Unix epoch. `VIGIL_NOW` overrides it (tests).
+pub fn now() -> u64 {
+    if let Some(n) = std::env::var("VIGIL_NOW").ok().and_then(|s| s.parse().ok()) {
+        return n;
+    }
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The state folder: `VIGIL_STATE_DIR`, else `$XDG_STATE_HOME/vigil`, else
+/// `~/.local/state/vigil`.
+pub fn state_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("VIGIL_STATE_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    if let Some(d) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d).join("vigil");
+    }
+    let home = std::env::var_os("HOME").unwrap_or_default();
+    PathBuf::from(home).join(".local/state/vigil")
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    pub root: PathBuf,
+}
+
+/// File names may only hold these characters, so an id from hook input can
+/// never reach outside the state folder.
+pub fn safe_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+        && !s.starts_with('.')
+}
+
+impl Store {
+    pub fn open() -> Store {
+        Store { root: state_dir() }
+    }
+
+    pub fn at(root: impl Into<PathBuf>) -> Store {
+        Store { root: root.into() }
+    }
+
+    fn path(&self, dir: &str, name: &str) -> io::Result<PathBuf> {
+        if !safe_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("not a safe record name: {name:?}"),
+            ));
+        }
+        Ok(self.root.join(dir).join(format!("{name}.json")))
+    }
+
+    pub fn read(&self, dir: &str, name: &str) -> Option<Value> {
+        let p = self.path(dir, name).ok()?;
+        let text = fs::read_to_string(p).ok()?;
+        json::parse(&text).ok()
+    }
+
+    pub fn write(&self, dir: &str, name: &str, v: &Value) -> io::Result<()> {
+        let p = self.path(dir, name)?;
+        write_atomic(&p, v.to_json().as_bytes())
+    }
+
+    pub fn remove(&self, dir: &str, name: &str) {
+        if let Ok(p) = self.path(dir, name) {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    /// Names (without `.json`) of the records in `dir`.
+    pub fn list(&self, dir: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(rd) = fs::read_dir(self.root.join(dir)) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().into_owned();
+                if let Some(stem) = n.strip_suffix(".json") {
+                    if safe_name(stem) {
+                        out.push(stem.to_string());
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    pub fn file(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+}
+
+pub fn write_atomic(p: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = p.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = p.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, p)
+}
+
+// Small readers for records.
+
+pub fn s(v: &Value, k: &str) -> String {
+    v.get(k).and_then(Value::as_str).unwrap_or("").to_string()
+}
+
+pub fn u(v: &Value, k: &str) -> u64 {
+    v.get(k).and_then(Value::as_u64).unwrap_or(0)
+}
+
+pub fn opt_u(v: &Value, k: &str) -> Option<u64> {
+    v.get(k).and_then(Value::as_u64)
+}
+
+pub fn b(v: &Value, k: &str) -> bool {
+    v.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+
+pub fn i(v: &Value, k: &str) -> i64 {
+    match v.get(k) {
+        Some(Value::Number(n)) => n.parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+pub fn strs(v: &Value, k: &str) -> Vec<String> {
+    v.get(k)
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn str_array(items: &[String]) -> Value {
+    Value::Array(items.iter().map(|x| Value::str(x.clone())).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_cannot_escape() {
+        assert!(safe_name("b2fiz7q0l"));
+        assert!(safe_name("g4012-1796521505"));
+        assert!(!safe_name("../x"));
+        assert!(!safe_name("a/b"));
+        assert!(!safe_name(".hidden"));
+        assert!(!safe_name(""));
+    }
+
+    #[test]
+    fn write_read_list_remove() {
+        let dir = std::env::temp_dir().join(format!("vigil-store-{}", std::process::id()));
+        let st = Store::at(&dir);
+        st.write(
+            "groups",
+            "abc",
+            &Value::obj(vec![("id", Value::str("abc"))]),
+        )
+        .unwrap();
+        assert_eq!(s(&st.read("groups", "abc").unwrap(), "id"), "abc");
+        assert_eq!(st.list("groups"), vec!["abc"]);
+        st.remove("groups", "abc");
+        assert!(st.list("groups").is_empty());
+        assert!(st.write("groups", "../x", &Value::Null).is_err());
+        fs::remove_dir_all(dir).ok();
+    }
+}
