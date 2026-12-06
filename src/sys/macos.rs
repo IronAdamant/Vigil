@@ -319,6 +319,23 @@ pub fn cwd(pid: i32) -> Option<String> {
 /// The process's arguments (argv). macOS shows them for any process of the
 /// same user, platform binaries included (their environment is hidden).
 pub fn argv(pid: i32) -> Option<Vec<String>> {
+    procargs(pid).map(|(argv, _)| argv)
+}
+
+/// One variable of the process's environment, as it was at exec. `None`
+/// when it is not set or cannot be read (platform binaries such as
+/// `/bin/sleep` hide their environment).
+pub fn env_var(pid: i32, name: &str) -> Option<String> {
+    let (_, env) = procargs(pid)?;
+    env.into_iter().find_map(|e| {
+        e.strip_prefix(name)
+            .and_then(|r| r.strip_prefix('='))
+            .map(str::to_string)
+    })
+}
+
+/// argv and the environment from `KERN_PROCARGS2`.
+fn procargs(pid: i32) -> Option<(Vec<String>, Vec<String>)> {
     let mut size: usize = 1 << 20;
     let mut buf = vec![0u8; size];
     let mib = [1 as c_int, 49, pid]; // CTL_KERN, KERN_PROCARGS2
@@ -347,16 +364,29 @@ pub fn argv(pid: i32) -> Option<Vec<String>> {
     while i < buf.len() && buf[i] == 0 {
         i += 1;
     }
-    let mut out = Vec::with_capacity(argc);
-    while out.len() < argc && i < buf.len() {
-        let start = i;
-        while i < buf.len() && buf[i] != 0 {
-            i += 1;
+    let word = |i: &mut usize| {
+        let start = *i;
+        while *i < buf.len() && buf[*i] != 0 {
+            *i += 1;
         }
-        out.push(String::from_utf8_lossy(&buf[start..i]).into_owned());
-        i += 1;
+        let w = String::from_utf8_lossy(&buf[start..*i]).into_owned();
+        *i += 1;
+        w
+    };
+    let mut argv = Vec::with_capacity(argc);
+    while argv.len() < argc && i < buf.len() {
+        argv.push(word(&mut i));
     }
-    Some(out)
+    // The environment follows, ended by an empty string.
+    let mut env = Vec::new();
+    while i < buf.len() {
+        let w = word(&mut i);
+        if w.is_empty() {
+            break;
+        }
+        env.push(w);
+    }
+    Some((argv, env))
 }
 
 /// True if a process with this pid exists (ours or not).

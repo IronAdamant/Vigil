@@ -191,7 +191,7 @@ pub fn runs_vigil_watch(cmd: &str) -> bool {
 /// `/x/run.sh`): a small regular file, read, never run. Agents write their
 /// polls into scripts too (adversarial run 2, 6 Dec: `bash wait-for-done.sh`
 /// polled at about 1 % of a core and read as busy).
-fn script_text(t: &[String]) -> Vec<String> {
+fn script_text(t: &[String], base: &str) -> Vec<String> {
     const MAX: u64 = 64 * 1024;
     let shells = ["sh", "bash", "zsh", "dash", "ksh"];
     let mut paths = Vec::new();
@@ -213,7 +213,17 @@ fn script_text(t: &[String]) -> Vec<String> {
     }
     paths
         .into_iter()
-        .filter(|p| p.starts_with('/'))
+        .filter_map(|p| {
+            // A relative path is the folder's the command runs in (adversarial
+            // run 3, 6 Dec: `cd w && bash ./poll.sh` was not read).
+            if p.starts_with('/') {
+                Some(p)
+            } else if base.starts_with('/') && !p.contains('$') && !p.starts_with('~') {
+                Some(format!("{}/{p}", base.trim_end_matches('/')))
+            } else {
+                None
+            }
+        })
         .filter_map(|p| {
             let m = std::fs::metadata(&p).ok()?;
             (m.is_file() && m.len() <= MAX)
@@ -224,11 +234,33 @@ fn script_text(t: &[String]) -> Vec<String> {
 }
 
 /// The command, any script handed to a shell with `-c` inside it, and the
-/// text of a script file it runs.
-fn layers(cmd: &str) -> Vec<String> {
+/// text of a script file it runs. `cwd` is the folder it runs in, if known:
+/// with the `cd`s inside the command it places scripts named by a relative
+/// path.
+fn layers(cmd: &str, cwd: &str) -> Vec<String> {
     let mut out = Vec::new();
-    layers_into(cmd, 0, &mut out);
+    layers_into(cmd, cwd, 0, &mut out);
     out
+}
+
+/// The folder a command's last `cd` leaves it in, from `cwd`; `cwd` when
+/// there is none, empty when it cannot be known (`cd "$D"`).
+pub fn folder_after_cds(cmd: &str, cwd: &str) -> String {
+    let mut base = cwd.to_string();
+    for d in cd_dirs(cmd) {
+        if d.contains('$') || d.contains('`') || d == "-" {
+            base.clear();
+        } else if d.starts_with('/') {
+            base = d;
+        } else if let Some(rest) = d.strip_prefix("~/") {
+            base = std::env::var("HOME")
+                .map(|h| format!("{h}/{rest}"))
+                .unwrap_or_default();
+        } else if base.starts_with('/') {
+            base = format!("{}/{d}", base.trim_end_matches('/'));
+        }
+    }
+    base
 }
 
 /// At most `MAX_LAYERS` texts, at most `MAX_DEPTH` deep: a script that runs
@@ -237,7 +269,7 @@ fn layers(cmd: &str) -> Vec<String> {
 const MAX_LAYERS: usize = 4;
 const MAX_DEPTH: usize = 3;
 
-fn layers_into(cmd: &str, depth: usize, out: &mut Vec<String>) {
+fn layers_into(cmd: &str, cwd: &str, depth: usize, out: &mut Vec<String>) {
     if out.len() >= MAX_LAYERS {
         return;
     }
@@ -246,13 +278,14 @@ fn layers_into(cmd: &str, depth: usize, out: &mut Vec<String>) {
         return;
     }
     let t = tokens(cmd);
-    for text in script_text(&t) {
-        layers_into(&text, depth + 1, out);
+    let base = folder_after_cds(cmd, cwd);
+    for text in script_text(&t, &base) {
+        layers_into(&text, &base, depth + 1, out);
     }
     for (i, w) in t.iter().enumerate() {
         if w == "-c" && i > 0 && t[i - 1].ends_with("sh") {
             if let Some(inner) = t.get(i + 1) {
-                layers_into(inner, depth + 1, out);
+                layers_into(inner, cwd, depth + 1, out);
             }
         }
     }
@@ -261,7 +294,12 @@ fn layers_into(cmd: &str, depth: usize, out: &mut Vec<String>) {
 /// A command that waits: an until-loop, a while-loop with sleep, `wait`,
 /// `tail -f/-F`, `inotifywait` or `fswatch`, also inside `sh -c "..."`.
 pub fn is_wait(cmd: &str) -> bool {
-    layers(cmd).iter().any(|c| is_wait_flat(c))
+    is_wait_at(cmd, "")
+}
+
+/// `is_wait` for a command run in the folder `cwd`.
+pub fn is_wait_at(cmd: &str, cwd: &str) -> bool {
+    layers(cmd, cwd).iter().any(|c| is_wait_flat(c))
 }
 
 /// Indices of the words in command position: first in a simple command,
@@ -336,6 +374,31 @@ fn is_wait_flat(cmd: &str) -> bool {
 }
 
 /// What a file wait is waiting for.
+/// The seconds a `sleep` with these arguments lasts (`900`, `1.5`, `5m`,
+/// `2h`, `1d`, several summed, as GNU and BSD `sleep` take them). `None`
+/// for anything else (`infinity`, a variable).
+pub fn sleep_secs(args: &[String]) -> Option<u64> {
+    if args.is_empty() {
+        return None;
+    }
+    let mut total = 0f64;
+    for a in args {
+        let (num, mul) = match a.chars().last()? {
+            's' => (&a[..a.len() - 1], 1.0),
+            'm' => (&a[..a.len() - 1], 60.0),
+            'h' => (&a[..a.len() - 1], 3600.0),
+            'd' => (&a[..a.len() - 1], 86400.0),
+            _ => (a.as_str(), 1.0),
+        };
+        let n: f64 = num.parse().ok()?;
+        if !n.is_finite() || n < 0.0 {
+            return None;
+        }
+        total += n * mul;
+    }
+    (total < 1e12).then(|| total.ceil() as u64)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileWait {
     /// The text a grep waits for; empty for "the file exists".
@@ -348,7 +411,12 @@ pub struct FileWait {
 /// Negated waits (`until ! grep`, `[ -z ... ]`) return `None`: their event
 /// cannot be judged from the file.
 pub fn file_wait(cmd: &str) -> Option<FileWait> {
-    layers(cmd).iter().find_map(|c| file_wait_flat(c))
+    file_wait_at(cmd, "")
+}
+
+/// `file_wait` for a command run in the folder `cwd`.
+pub fn file_wait_at(cmd: &str, cwd: &str) -> Option<FileWait> {
+    layers(cmd, cwd).iter().find_map(|c| file_wait_flat(c))
 }
 
 fn file_wait_flat(cmd: &str) -> Option<FileWait> {
@@ -519,6 +587,20 @@ mod tests {
         assert_eq!(fw.pattern, "DONE");
         assert!(!super::is_wait(&format!("bash {}", batch.display())));
         assert!(!super::is_wait("bash missing/relative.sh"));
+        // A relative path is placed by the folder and the command's `cd`s.
+        let d = dir.display().to_string();
+        assert!(super::is_wait_at("bash ./poll.sh", &d));
+        assert!(super::is_wait_at("./poll.sh", &d));
+        assert!(super::is_wait(&format!("cd {d} && bash ./poll.sh")));
+        assert!(super::is_wait_at(
+            &format!(
+                "cd {} && sh poll.sh",
+                dir.file_name().unwrap().to_string_lossy()
+            ),
+            &std::env::temp_dir().display().to_string()
+        ));
+        assert!(!super::is_wait_at("cd \"$D\" && bash ./poll.sh", &d));
+        assert!(!super::is_wait("bash ./poll.sh"));
         // A script that runs itself ends.
         let me = dir.join("me.sh");
         std::fs::write(&me, format!("bash {}\n", me.display())).unwrap();
@@ -526,6 +608,25 @@ mod tests {
         let deep = "bash -c ".repeat(20_000);
         assert!(!super::is_wait(&deep));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sleep_lengths() {
+        let v =
+            |a: &[&str]| super::sleep_secs(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(v(&["900"]), Some(900));
+        assert_eq!(v(&["1.5"]), Some(2));
+        assert_eq!(v(&["5m", "30"]), Some(330));
+        assert_eq!(v(&["2h"]), Some(7200));
+        assert_eq!(v(&["1d"]), Some(86400));
+        assert_eq!(v(&["infinity"]), None);
+        assert_eq!(v(&["inf"]), None);
+        assert_eq!(v(&["nan"]), None);
+        assert_eq!(v(&["-5"]), None);
+        assert_eq!(v(&["1e300"]), None);
+        assert_eq!(v(&["$T"]), None);
+        assert_eq!(v(&[""]), None);
+        assert_eq!(v(&[]), None);
     }
 
     #[test]

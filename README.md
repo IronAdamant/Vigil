@@ -28,13 +28,15 @@ new connection, and nobody holds the awaited file open for writing.
   exits): growth of its output or any file it writes, CPU, disk, new
   connections. Any one means busy, and while a group is busy Vigil says
   nothing. A wait's own polling (under 10 % of a core) does not count, and a
-  poll written into a script is read as one. A group sharing its output
+  poll written into a script (by absolute path, or relative to the folder the
+  command runs in) is read as one. A group sharing its output
   with a busy child that left its process group is busy too. A process
   stopped by a signal is named as stopped.
 - **Asks** the main agent when a decision is due:
   - an agent waits on a group that has been idle for a full minute (the pair);
   - a group runs past the time the agent said it would take, and is idle;
-  - a wait cannot complete: the pattern is absent and no process writes the file;
+  - a wait cannot complete: the pattern is absent and no process writes the file
+    (for `grep -r`, any file in the folder);
   - a leftover nobody waits on has been idle for 45 minutes;
   - processes from an ended session are still running.
 - **Shows evidence** with each check-in: the signals, the last output lines,

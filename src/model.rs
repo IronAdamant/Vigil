@@ -213,6 +213,11 @@ pub struct Activity {
     pub orphaned: bool,
     /// Pids stopped by a signal at the last sample.
     pub stopped: Vec<String>,
+    /// When the `sleep` the group sits in ends (seconds since the epoch),
+    /// if a `sleep` and shells were all it ran at the last sample; else 0.
+    pub sleep_until: u64,
+    /// That `sleep`'s arguments, for the evidence.
+    pub sleep_args: String,
     pub gone_at: u64,
     /// Last CPU share over the last window, in hundredths of a percent.
     pub cpu_bp: u64,
@@ -240,6 +245,8 @@ impl Activity {
                 output_unlinked: b(&v, "output_unlinked"),
                 orphaned: b(&v, "orphaned"),
                 stopped: strs(&v, "stopped"),
+                sleep_until: u(&v, "sleep_until"),
+                sleep_args: s(&v, "sleep_args"),
                 gone_at: u(&v, "gone_at"),
                 cpu_bp: u(&v, "cpu_bp"),
                 told: strs(&v, "told"),
@@ -272,6 +279,8 @@ impl Activity {
                 ("output_unlinked", Value::Bool(self.output_unlinked)),
                 ("orphaned", Value::Bool(self.orphaned)),
                 ("stopped", str_array(&self.stopped)),
+                ("sleep_until", Value::uint(self.sleep_until)),
+                ("sleep_args", Value::str(&self.sleep_args)),
                 ("gone_at", Value::uint(self.gone_at)),
                 ("cpu_bp", Value::uint(self.cpu_bp)),
                 ("told", str_array(&self.told)),

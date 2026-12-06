@@ -286,10 +286,7 @@ fn dead_producer_means_cannot_arrive() {
     assert!(!e.state_of("twait").contains("cannot"));
     let out = e.stale_until(40, |o| o.contains("cannot-arrive"));
     assert!(out.contains("twait"), "{out}");
-    assert!(
-        out.contains("no process has logs/ingest.log open for writing"),
-        "{out}"
-    );
+    assert!(out.contains("/logs/ingest.log open for writing"), "{out}");
     assert!(out.contains("it is a wait, not work"), "{out}");
     // Its polling is not activity: under the floor, or (over these short
     // test windows, where process starts weigh more) not counted.

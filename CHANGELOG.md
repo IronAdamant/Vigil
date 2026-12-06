@@ -2,6 +2,23 @@
 
 ## 0.1.0 (unreleased)
 
+Third and fourth adversarial runs (SPEC.md section 17, 6 December 2026):
+
+- A detached child belongs to the call that started it: a call's own
+  children are registered before older pending records are settled, and
+  process group numbers (pids are handed out in order) tell two calls in
+  one folder apart.
+- A child that carries this session's `CLAUDE_CODE_SESSION_ID` is this
+  session's even after it changes folder, and a `setsid` daemon that leads
+  its own group is registered.
+- `grep -r X folder` waits are judged by the files inside the folder, not
+  the folder entry; a write into the folder means it can still arrive.
+- Relative paths in waits and scripts are read from the folder the command
+  `cd`s into (`cd w && bash ./poll.sh`, `cd repo && until grep -rq X .`).
+- unittest, pytest and `go test` summaries are recognised; a listening
+  server's "passed" or "compiled successfully" is not a summary.
+- A group that only sleeps names its `sleep` and when it ends.
+
 Second adversarial run (SPEC.md section 17, 6 December 2026):
 
 - A check-in needs a full idle minute, not only two idle samples: early

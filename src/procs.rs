@@ -159,6 +159,18 @@ pub fn written(fds: &[Fd]) -> Vec<(String, u64)> {
 
 /// Processes of this user that hold `path` open, and whether for writing.
 pub fn holders(snap: &Snapshot, path: &str) -> Vec<(i32, bool)> {
+    holders_where(snap, |fp| fp == path)
+}
+
+/// Processes of this user that hold a file under the folder `dir` open, and
+/// whether for writing (a `grep -r` wait reads a folder; its writers open
+/// the files inside it).
+pub fn holders_under(snap: &Snapshot, dir: &str) -> Vec<(i32, bool)> {
+    let prefix = format!("{}/", dir.trim_end_matches('/'));
+    holders_where(snap, |fp| fp.starts_with(&prefix))
+}
+
+fn holders_where(snap: &Snapshot, want: impl Fn(&str) -> bool) -> Vec<(i32, bool)> {
     let mut v = Vec::new();
     for p in snap.mine() {
         if let Some(fds) = sys::fds(p.pid) {
@@ -167,7 +179,7 @@ pub fn holders(snap: &Snapshot, path: &str) -> Vec<(i32, bool)> {
                     path: fp, write, ..
                 } = f
                 {
-                    if fp == path {
+                    if want(&fp) {
                         v.push((p.pid, write));
                     }
                 }

@@ -241,6 +241,9 @@ fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now
             &pending_name(sid, &tid),
             &Value::obj(vec![
                 ("at", Value::uint(now)),
+                // Pids are handed out in order: the call's shell, and so its
+                // process group, comes after this hook's pid.
+                ("mark", Value::uint(std::process::id() as u64)),
                 ("session", Value::str(sid)),
                 ("agent", Value::str(agent)),
                 ("agent_type", Value::str(agent_type)),
@@ -251,7 +254,7 @@ fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now
             ]),
         );
     }
-    if !background && shell::is_wait(&cmd) {
+    if !background && shell::is_wait_at(&cmd, &s(v, "cwd")) {
         let mut w = Waiter::load(st, sid, agent);
         w.agent_type = agent_type.to_string();
         w.in_wait_id = tid;
@@ -274,7 +277,7 @@ fn post_tool(
     let input = v.get("tool_input").cloned().unwrap_or(Value::Null);
     let resp = v.get("tool_response").cloned().unwrap_or(Value::Null);
     let tid = s(v, "tool_use_id");
-    let mut registered = settle_pending(st, sid, now) > 0;
+    let mut registered = false;
     if tool == "Bash" {
         let mut w = Waiter::load(st, sid, agent);
         if !w.in_wait_id.is_empty() && w.in_wait_id == tid {
@@ -312,11 +315,18 @@ fn post_tool(
                 registered = true;
             }
         } else if shell::detaches(&cmd) {
-            let pre = st
-                .read("pending", &pending_name(sid, &tid))
-                .map(|p| u(&p, "at"))
-                .unwrap_or(now.saturating_sub(600));
-            st.remove("pending", &pending_name(sid, &tid));
+            let own = pending_name(sid, &tid);
+            let records = pending_records(st, sid);
+            let window = match records.iter().find(|(n, _)| *n == own) {
+                Some((_, p)) => Window::of(p, &records),
+                None => Window {
+                    pre: now.saturating_sub(600),
+                    until: u64::MAX,
+                    mark: 0,
+                    next_mark: 0,
+                },
+            };
+            st.remove("pending", &own);
             ensure_session(st, sid, cwd, now);
             registered = register_detached(
                 st,
@@ -326,7 +336,7 @@ fn post_tool(
                 cwd,
                 &cmd,
                 &s(&input, "description"),
-                pre,
+                window,
                 now,
             ) > 0;
         }
@@ -356,6 +366,10 @@ fn post_tool(
             let _ = g.save(st);
         }
     }
+    // Older background calls' records after this call's own: what this call
+    // left running is its own (adversarial run 3, 6 Dec: a later call's
+    // worker was claimed by an earlier record and given its command).
+    registered |= settle_pending(st, sid, now) > 0;
     if agent != "main" {
         return None;
     }
@@ -375,11 +389,90 @@ fn post_tool(
     (!lines.is_empty()).then(|| context("PostToolUse", &lines.join("\n\n")))
 }
 
-/// Register children a returned foreground call left running (maintainer's decision, 6 Dec:
+/// Which processes a detaching call may claim: those started from `pre`
+/// (seconds) and before `until`, in a process group numbered from `mark`
+/// (the pre-tool hook's pid) and before `next_mark` (the session's next
+/// detaching call's). 0 marks are unknown.
+#[derive(Debug, Clone, Copy)]
+pub struct Window {
+    pub pre: u64,
+    pub until: u64,
+    pub mark: u64,
+    pub next_mark: u64,
+}
+
+impl Window {
+    /// The window of pending record `p` among the session's `records`. With
+    /// marks, process groups tell the calls apart (adversarial run 4, 6 Dec:
+    /// a background call's `sleep 8 && nohup server &` started its server
+    /// during a later call, which took it); without, start times do.
+    fn of(p: &Value, records: &[(String, Value)]) -> Window {
+        let at = u(p, "at");
+        let mark = u(p, "mark");
+        let later = |q: &&(String, Value)| {
+            let (t, m) = (u(&q.1, "at"), u(&q.1, "mark"));
+            if mark > 0 && m > 0 {
+                m != mark && pid_after(m, mark)
+            } else {
+                t > at
+            }
+        };
+        let next_mark = records
+            .iter()
+            .filter(later)
+            .map(|q| u(&q.1, "mark"))
+            .filter(|&m| m > 0 && mark > 0)
+            .min_by_key(|&m| (m + PID_RANGE - mark % PID_RANGE) % PID_RANGE)
+            .unwrap_or(0);
+        let until = if mark > 0 {
+            u64::MAX
+        } else {
+            records
+                .iter()
+                .filter(later)
+                .map(|q| u(&q.1, "at"))
+                .min()
+                .unwrap_or(u64::MAX)
+        };
+        Window {
+            pre: at,
+            until,
+            mark,
+            next_mark,
+        }
+    }
+
+    fn holds_group(&self, pgid: u64) -> bool {
+        (self.mark == 0 || pid_after(pgid, self.mark))
+            && (self.next_mark == 0 || !pid_after(pgid, self.next_mark))
+    }
+}
+
+/// Pids wrap after 99999 on macOS: a pid less than half the range ahead of
+/// another, counting around, was handed out after it.
+const PID_RANGE: u64 = 100_000;
+
+/// Whether pid `a` was handed out at or after pid `b`.
+fn pid_after(a: u64, b: u64) -> bool {
+    (a + PID_RANGE - b % PID_RANGE) % PID_RANGE < PID_RANGE / 2
+}
+
+/// The session's pending detach records.
+fn pending_records(st: &Store, sid: &str) -> Vec<(String, Value)> {
+    let prefix = format!("{sid}-");
+    st.list("pending")
+        .into_iter()
+        .filter(|name| name.starts_with(&prefix))
+        .filter_map(|name| st.read("pending", &name).map(|p| (name, p)))
+        .collect()
+}
+
+/// Register children a returned call left running (maintainer's decision, 6 Dec:
 /// `&`, `nohup`, `disown` children are the agent's). Survivors are
-/// processes started during the call, now orphaned, whose process group
-/// leader is gone, running in the call's folder or writing to this
-/// session's task files.
+/// processes started in the call's window, now orphaned, whose process
+/// group leader is gone (or that lead their own group, `setsid`), and that
+/// run in the call's folder, write to this session's task files, or carry
+/// this session's `CLAUDE_CODE_SESSION_ID`.
 #[allow(clippy::too_many_arguments)]
 pub fn register_detached(
     st: &Store,
@@ -389,11 +482,12 @@ pub fn register_detached(
     cwd: &str,
     cmd: &str,
     purpose: &str,
-    pre: u64,
+    window: Window,
     now: u64,
 ) -> usize {
     let Ok(snap) = Snapshot::take() else { return 0 };
-    let since_us = pre.saturating_sub(1) * 1_000_000;
+    let since_us = window.pre.saturating_sub(1) * 1_000_000;
+    let until_us = window.until.saturating_mul(1_000_000);
     let real = |p: &std::path::Path| {
         std::fs::canonicalize(p)
             .map(|c| c.to_string_lossy().into_owned())
@@ -417,14 +511,23 @@ pub fn register_detached(
     let mut groups: std::collections::BTreeMap<i32, Vec<&sys::ProcInfo>> = Default::default();
     for p in snap.mine() {
         if p.start_us < since_us
+            || p.start_us >= until_us
+            || p.pgid <= 0
+            || !window.holds_group(p.pgid as u64)
             || (p.ppid > 1 && snap.procs.get(&p.ppid).is_some_and(|pp| pp.pgid != p.pgid))
         {
             continue;
         }
-        if snap.procs.contains_key(&p.pgid) {
-            continue; // its group leader is alive: not left behind
+        // This session's id in its environment is proof it came from here.
+        // Another id is not proof against: the variable is fixed at exec and
+        // need not follow `/clear` or a resume.
+        let this_session = sys::env_var(p.pid, "CLAUDE_CODE_SESSION_ID").as_deref() == Some(sid);
+        if snap.procs.contains_key(&p.pgid) && !(p.pgid == p.pid && p.ppid == 1 && this_session) {
+            // Its group leader is alive: not left behind, unless it is that
+            // leader, orphaned, and of this session (a `setsid` daemon).
+            continue;
         }
-        let here = sys::cwd(p.pid).is_some_and(|c| folders.contains(&c));
+        let here = this_session || sys::cwd(p.pid).is_some_and(|c| folders.contains(&c));
         let ours = sys::fds(p.pid).is_some_and(|f| {
             procs::outputs(&f)
                 .iter()
@@ -487,22 +590,17 @@ const PENDING_SECS: u64 = 600;
 /// started since the command, in its folders. Cheap when nothing is pending
 /// (one directory read). Returns how many groups it registered.
 pub fn settle_pending(st: &Store, sid: &str, now: u64) -> usize {
-    let prefix = format!("{sid}-");
+    let records = pending_records(st, sid);
     let mut n = 0;
-    for name in st.list("pending") {
-        if !name.starts_with(&prefix) {
-            continue;
-        }
-        let Some(p) = st.read("pending", &name) else {
-            continue;
-        };
-        let at = u(&p, "at");
+    for (name, p) in &records {
+        let name = name.as_str();
+        let at = u(p, "at");
         let age = now.saturating_sub(at);
-        if !store::b(&p, "background") {
+        if !store::b(p, "background") {
             // A foreground call's record is settled by its own PostToolUse;
             // one left behind (the call was cut off) is dropped.
             if age > PENDING_SECS {
-                st.remove("pending", &name);
+                st.remove("pending", name);
             }
             continue;
         }
@@ -510,17 +608,17 @@ pub fn settle_pending(st: &Store, sid: &str, now: u64) -> usize {
             n += register_detached(
                 st,
                 sid,
-                &s(&p, "agent"),
-                &s(&p, "agent_type"),
-                &s(&p, "cwd"),
-                &s(&p, "command"),
-                &s(&p, "purpose"),
-                at,
+                &s(p, "agent"),
+                &s(p, "agent_type"),
+                &s(p, "cwd"),
+                &s(p, "command"),
+                &s(p, "purpose"),
+                Window::of(p, &records),
                 now,
             );
         }
         if age > PENDING_SECS {
-            st.remove("pending", &name);
+            st.remove("pending", name);
         }
     }
     n
@@ -618,12 +716,50 @@ fn hook_checkin(st: &Store, sid: &str, now: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::notification;
+    use super::{notification, Value, Window};
 
     #[test]
     fn parses_notifications() {
         let p = "<task-notification>\n<task-id>bape5dm9o</task-id>\n<tool-use-id>t</tool-use-id>\n<status>killed</status>\n</task-notification>";
         assert_eq!(notification(p), Some(("bape5dm9o".into(), "killed".into())));
         assert_eq!(notification("hello"), None);
+    }
+
+    fn rec(at: u64, mark: u64) -> (String, Value) {
+        (
+            format!("s-{at}-{mark}"),
+            Value::obj(vec![("at", Value::uint(at)), ("mark", Value::uint(mark))]),
+        )
+    }
+
+    #[test]
+    fn calls_own_the_groups_numbered_after_them() {
+        let records = vec![rec(100, 23170), rec(101, 23180)];
+        let a = Window::of(&records[0].1, &records);
+        let b = Window::of(&records[1].1, &records);
+        assert_eq!((a.next_mark, b.next_mark), (23180, 0));
+        assert_eq!(a.until, u64::MAX); // marks, not times, split them
+                                       // A's shell (23176) started A's server during B's call.
+        assert!(a.holds_group(23176) && !b.holds_group(23176));
+        assert!(!a.holds_group(23182) && b.holds_group(23182));
+        assert!(!a.holds_group(23100));
+    }
+
+    #[test]
+    fn pids_wrap() {
+        assert!(super::pid_after(5, 99_990));
+        assert!(!super::pid_after(99_990, 5));
+        let records = vec![rec(100, 99_990), rec(101, 12)];
+        let a = Window::of(&records[0].1, &records);
+        assert_eq!(a.next_mark, 12);
+        assert!(a.holds_group(99_995) && a.holds_group(3) && !a.holds_group(20));
+    }
+
+    #[test]
+    fn without_marks_start_times_split_them() {
+        let records = vec![rec(100, 0), rec(130, 0)];
+        let a = Window::of(&records[0].1, &records);
+        assert_eq!((a.until, a.next_mark), (130, 0));
+        assert!(a.holds_group(1));
     }
 }

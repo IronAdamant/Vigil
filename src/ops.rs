@@ -64,14 +64,15 @@ fn state(st: &Store, g: &Group, a: &Activity, d: &Decision, snap: &Snapshot, now
     if a.sampled_at == 0 {
         return "starting".into();
     }
-    let mut s =
-        if shell::is_wait(&g.command) && detect::cannot_arrive_for(st, g, snap, now).is_some() {
-            "cannot-arrive".to_string()
-        } else if a.idle_samples == 0 {
-            "busy".to_string()
-        } else {
-            "idle".to_string()
-        };
+    let mut s = if shell::is_wait_at(&g.command, &g.project)
+        && detect::cannot_arrive_for(st, g, snap, now).is_some()
+    {
+        "cannot-arrive".to_string()
+    } else if a.idle_samples == 0 {
+        "busy".to_string()
+    } else {
+        "idle".to_string()
+    };
     if !a.listening.is_empty() {
         s.push_str(", server");
     } else if s == "idle" && !a.conns.is_empty() {

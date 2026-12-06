@@ -17,6 +17,31 @@ pub fn cut(s: &str, n: usize) -> String {
 }
 
 /// What "narrower" means for this group's shape, if Vigil can tell.
+/// Whether lowercased output holds a runner's final summary: jest, vitest
+/// and mocha (`tests:`, `passed`), cargo (`test result:`), pytest (`2
+/// failed in`), unittest (`ran 3 tests in`), go (`ok  <tab>pkg`, `fail<tab>`)
+/// and the bundlers' "built" lines.
+/// A server's log is not a summary: one that listens counts only a test
+/// runner's own lines (adversarial run 4, 6 Dec: "healthcheck passed" from a
+/// live server read as final results).
+fn final_summary(out: &str, listening: bool) -> bool {
+    let runner = [
+        "tests:",
+        "ran all test suites",
+        "test result:",
+        " passed in ",
+        " failed in ",
+    ];
+    let loose = ["passed", "built in", "✓ built", "compiled successfully"];
+    runner.iter().any(|s| out.contains(s))
+        || (!listening && loose.iter().any(|s| out.contains(s)))
+        || out.lines().map(str::trim_start).any(|l| {
+            (l.starts_with("ran ") && (l.contains(" test in ") || l.contains(" tests in ")))
+                || (l.starts_with("ok ") && l.contains('\t'))
+                || l.starts_with("fail\t")
+        })
+}
+
 pub fn hint(g: &Group, a: &Activity, last: &[String]) -> Option<String> {
     let cmd = g.command.to_lowercase();
     let out = last.join("\n").to_lowercase();
@@ -26,16 +51,7 @@ pub fn hint(g: &Group, a: &Activity, last: &[String]) -> Option<String> {
             a.stopped.join(", ")
         ));
     }
-    let summary = [
-        "tests:",
-        "ran all test suites",
-        "test result: ok",
-        "passed",
-        "built in",
-        "✓ built",
-        "compiled successfully",
-    ];
-    if summary.iter().any(|s| out.contains(s)) {
+    if final_summary(&out, !a.listening.is_empty()) {
         let words = crate::shell::tokens(&cmd);
         let has = |w: &str| {
             words
@@ -70,10 +86,18 @@ pub fn hint(g: &Group, a: &Activity, last: &[String]) -> Option<String> {
             "it is a watch mode; run the one-shot form of the same command instead".into(),
         );
     }
-    if crate::shell::is_wait(&g.command) {
+    if crate::shell::is_wait_at(&g.command, &g.project) {
         return Some(
             "it is a wait, not work; do not rerun it; check the producer's exit code and last lines instead".into(),
         );
+    }
+    if a.sleep_until > 0 {
+        let left = a.sleep_until.saturating_sub(a.sampled_at);
+        return Some(format!(
+            "all it runs is `sleep {}`, which ends in about {}: the steps before it finished and it is waiting out a timer, not working; decide whether that wait is still needed",
+            a.sleep_args,
+            crate::model::fmt_duration(left)
+        ));
     }
     if cmd.contains(" dev") || cmd.contains("serve") || cmd.contains("server") {
         return Some(
@@ -110,11 +134,12 @@ fn signals(g: &Group, a: &Activity) -> String {
             ports
         );
     }
-    let floor = if a.cpu_bp >= activity::CPU_FLOOR_BP && crate::shell::is_wait(&g.command) {
-        "a wait's own polling, not counted: under the 10 % floor for waits"
-    } else {
-        "under the 1 % floor"
-    };
+    let floor =
+        if a.cpu_bp >= activity::CPU_FLOOR_BP && crate::shell::is_wait_at(&g.command, &g.project) {
+            "a wait's own polling, not counted: under the 10 % floor for waits"
+        } else {
+            "under the 1 % floor"
+        };
     format!(
         "no output growth, CPU {}.{:02} % ({floor}), no disk I/O, {}, {}",
         a.cpu_bp / 100,
@@ -233,4 +258,40 @@ pub fn checkin(findings: &[Finding], session: Option<&str>, now: u64) -> String 
         None => s.push_str("Decide each one with the commands above.\n"),
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn final_summaries() {
+        let yes = [
+            "ran 1 test in 0.000s\n\nok",
+            "ran 12 tests in 1.2s\n\nfailed (failures=1)",
+            "===== 2 failed in 0.31s =====",
+            "===== 3 passed in 0.10s =====",
+            "test result: failed. 1 passed; 1 failed",
+            "ok  \texample.com/pkg\t0.012s",
+            "fail\texample.com/pkg\t0.3s",
+            "tests:       4 passed, 4 total",
+        ];
+        for o in yes {
+            assert!(super::final_summary(o, false), "{o}");
+        }
+        let no = [
+            "ran out of memory",
+            "step 3 ok",
+            "running 4 tests",
+            "ok, starting server",
+            "listening on :8000",
+        ];
+        for o in no {
+            assert!(!super::final_summary(o, false), "{o}");
+        }
+        // A listening server's log: loose words do not count, a runner's do.
+        assert!(super::final_summary("healthcheck passed", false));
+        assert!(!super::final_summary("healthcheck passed", true));
+        assert!(!super::final_summary("webpack compiled successfully", true));
+        assert!(super::final_summary("tests:       4 passed, 4 total", true));
+        assert!(super::final_summary("===== 3 passed in 0.10s =====", true));
+    }
 }

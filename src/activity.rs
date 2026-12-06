@@ -211,8 +211,8 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
     };
     // A wait's own CPU is its polling (on macOS a `grep; sleep 2` loop costs
     // about 0.85 % of a core in process starts alone), not work: for a wait
-    // command, CPU is not activity.
-    let floor = if crate::shell::is_wait(&g.command) {
+    // command, CPU counts only above the wait floor (10 % of a core).
+    let floor = if crate::shell::is_wait_at(&g.command, &g.project) {
         WAIT_CPU_FLOOR_BP
     } else {
         CPU_FLOOR_BP
@@ -274,8 +274,41 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
         .filter(|p| p.stopped)
         .map(|p| p.pid.to_string())
         .collect();
+    (a.sleep_until, a.sleep_args) = sleeping(&snap.group(g.pgid));
     let _ = a.save(st);
     a
+}
+
+/// When the group's `sleep` ends and its arguments, if a `sleep` and the
+/// shells around it are all the group runs (adversarial run 3, 6 Dec: a
+/// plain `sleep 900` got "rerun with a time limit"). `(0, "")` otherwise.
+fn sleeping(members: &[&sys::ProcInfo]) -> (u64, String) {
+    const SHELLS: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "nohup", "timeout"];
+    let mut until = 0;
+    let mut args = String::new();
+    for p in members {
+        if p.zombie {
+            continue;
+        }
+        if p.stopped || (p.comm != "sleep" && !SHELLS.contains(&p.comm.as_str())) {
+            return (0, String::new());
+        }
+        if p.comm != "sleep" {
+            continue;
+        }
+        let Some(argv) = sys::argv(p.pid) else {
+            return (0, String::new());
+        };
+        let Some(secs) = crate::shell::sleep_secs(&argv[1.min(argv.len())..]) else {
+            return (0, String::new());
+        };
+        let end = (p.start_us / 1_000_000).saturating_add(secs);
+        if end > until {
+            until = end;
+            args = argv[1.min(argv.len())..].join(" ");
+        }
+    }
+    (until, args)
 }
 
 /// The last `n` lines of the group's output, from its task file or the

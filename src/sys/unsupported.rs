@@ -45,6 +45,10 @@ pub fn argv(_pid: i32) -> Option<Vec<String>> {
     None
 }
 
+pub fn env_var(_pid: i32, _name: &str) -> Option<String> {
+    None
+}
+
 pub fn alive(_pid: i32) -> bool {
     false
 }

@@ -235,16 +235,23 @@ pub fn cannot_arrive(
     now: u64,
 ) -> Option<String> {
     let still = 2 * activity::sample_secs();
-    let fw = shell::file_wait(cmd)?;
+    let fw = shell::file_wait_at(cmd, cwd)?;
     if !fw.pattern.is_empty() && !shell::literal(&fw.pattern) {
         return None;
     }
     let mut reasons = Vec::new();
+    let mut shown = Vec::new();
+    // Relative paths are the folder's the command `cd`s into (adversarial
+    // run 4, 6 Dec: `cd sample && until grep -rq X .` judged the call's
+    // own folder).
+    let base = shell::folder_after_cds(cmd, cwd);
     for f in &fw.files {
-        let p = if Path::new(f).is_absolute() || cwd.is_empty() {
+        let p = if Path::new(f).is_absolute() {
             Path::new(f).to_path_buf()
+        } else if base.starts_with('/') {
+            Path::new(&base).join(f)
         } else {
-            Path::new(cwd).join(f)
+            return None; // where it runs is not known
         };
         let full = std::fs::canonicalize(&p).unwrap_or(p.clone());
         let full_s = full.to_string_lossy().into_owned();
@@ -253,29 +260,41 @@ pub fn cannot_arrive(
             // which a scan cannot prove. Not judged.
             return None;
         }
-        if let Ok(text) = std::fs::read(&full) {
-            if String::from_utf8_lossy(&text).contains(&fw.pattern) {
-                return None; // already there: the waiter will see it
-            }
+        let (has, changed, writers) = if full.is_dir() {
+            // `grep -r X dir`: the files inside it are what change.
+            let Some(d) = dir_state(&full, &fw.pattern) else {
+                return None; // too large to judge
+            };
+            let w = crate::procs::holders_under(snap, &full_s);
+            (d.has, d.changed.unwrap_or(since), w)
+        } else {
+            let has = std::fs::read(&full)
+                .ok()
+                .map(|t| String::from_utf8_lossy(&t).contains(&fw.pattern));
+            let changed = std::fs::metadata(&full)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(since);
+            (has, changed, crate::procs::holders(snap, &full_s))
+        };
+        if has == Some(true) {
+            return None; // already there: the waiter will see it
         }
-        let changed = std::fs::metadata(&full)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs())
-            .unwrap_or(since);
         if now.saturating_sub(changed) < still {
             return None; // written to (or waited on) too recently to judge
         }
-        let writers: Vec<i32> = crate::procs::holders(snap, &full_s)
-            .into_iter()
-            .filter(|(_, w)| *w)
-            .map(|(p, _)| p)
-            .collect();
-        if !writers.is_empty() {
+        if writers.iter().any(|(_, w)| *w) {
             return None;
         }
-        reasons.push(format!("no process has {f} open for writing"));
+        let f = &full_s;
+        reasons.push(if full.is_dir() {
+            format!("nothing in {f} has changed for {still}s and no process has a file in it open for writing")
+        } else {
+            format!("no process has {f} open for writing")
+        });
+        shown.push(full_s.clone());
     }
     if reasons.is_empty() {
         return None;
@@ -283,9 +302,58 @@ pub fn cannot_arrive(
     Some(format!(
         "waiting for \"{}\" in {}; it is not there and {}",
         fw.pattern,
-        fw.files.join(", "),
+        shown.join(", "),
         reasons.join("; ")
     ))
+}
+
+/// What a folder a `grep -r` wait reads holds: whether the pattern is in
+/// it (`None` when its files are too large to read) and when anything in
+/// it last changed. `None` when it has more entries than are worth walking.
+struct DirState {
+    has: Option<bool>,
+    changed: Option<u64>,
+}
+
+const DIR_ENTRIES: usize = 20_000;
+const DIR_READ_BYTES: u64 = 8 << 20;
+
+fn dir_state(dir: &Path, pattern: &str) -> Option<DirState> {
+    let secs = |m: &std::fs::Metadata| {
+        m.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+    };
+    let mut changed = std::fs::symlink_metadata(dir).ok().and_then(|m| secs(&m));
+    let mut files = Vec::new();
+    let mut bytes = 0u64;
+    let mut todo = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).ok()?.flatten() {
+            seen += 1;
+            if seen > DIR_ENTRIES {
+                return None;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            changed = changed.max(secs(&m));
+            if m.is_dir() {
+                todo.push(e.path());
+            } else if m.is_file() {
+                bytes += m.len();
+                files.push(e.path());
+            }
+        }
+    }
+    let has = (bytes <= DIR_READ_BYTES).then(|| {
+        files.iter().any(|f| {
+            std::fs::read(f)
+                .map(|t| String::from_utf8_lossy(&t).contains(pattern))
+                .unwrap_or(false)
+        })
+    });
+    Some(DirState { has, changed })
 }
 
 /// Due check-ins for the scope. Groups are sampled first by the caller.
@@ -389,7 +457,7 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         }
 
         // The waiting group's own command cannot complete.
-        if let Some(snap) = snap.filter(|_| shell::is_wait(&g.command)) {
+        if let Some(snap) = snap.filter(|_| shell::is_wait_at(&g.command, &g.project)) {
             if let Some(why) = cannot_arrive_for(st, &g, snap, now) {
                 let key = format!("cannot@{}", g.id);
                 if scope.include_told || !told(st, &key) {
