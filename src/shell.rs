@@ -497,6 +497,8 @@ mod tests {
         assert_eq!(super::tokens("a # b c\nd"), vec!["a", "\n", "d"]);
     }
 
+    // Unix paths: scripts are read by absolute `/` path.
+    #[cfg(unix)]
     #[test]
     fn a_script_is_read_not_run() {
         let dir = std::env::temp_dir().join(format!("vigil-script-{}", std::process::id()));
