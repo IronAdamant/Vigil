@@ -98,6 +98,11 @@ Tools: `vigil_list`, `vigil_stale`, `vigil_show`, `vigil_expect`,
 `vigil_keep`, `vigil_snooze`, `vigil_release`, `vigil_kill`. `watch` is not a
 tool: it has to run as a background task.
 
+With [Mem-Harness](https://github.com/IronAdamant/Mem-Harness), Vigil is one
+of its backends and the harness serves these tools; leave out the entry
+above, or each tool shows twice. Install the hooks above either way: the
+harness does not run them.
+
 ## Commands
 
 ```
@@ -107,10 +112,14 @@ vigil show ID [--json]
 vigil watch [--session ID] [--once]
 vigil expect ID DURATION      vigil keep ID [--until DURATION]
 vigil snooze ID DURATION      vigil release ID
-vigil kill ID [--reason TEXT] [--unowned]
+vigil kill ID [--reason TEXT] [--unowned] [--json]
 vigil scan [--json]           vigil hook EVENT       vigil ready [--json]
 vigil mcp
 ```
+
+Each decision (`expect`, `keep`, `snooze`, `release`, `kill`) also takes
+`--by WHO`, recorded with it; the default is `main` inside Claude Code,
+else `user`.
 
 A check-in looks like this:
 
