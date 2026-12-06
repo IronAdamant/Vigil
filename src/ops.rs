@@ -187,7 +187,11 @@ fn finding_value(f: &Finding, now: u64) -> Value {
         ),
         (
             "narrower",
-            match evidence::hint(&f.group, &activity::last_output(&f.group, &f.activity, 5)) {
+            match evidence::hint(
+                &f.group,
+                &f.activity,
+                &activity::last_output(&f.group, &f.activity, 5),
+            ) {
                 Some(h) => Value::String(h),
                 None => Value::Null,
             },
@@ -205,11 +209,11 @@ fn idle_rest(st: &Store, session: Option<&str>, have: &[Finding], now: u64) -> V
             continue;
         }
         let a = Activity::load(st, &g.id);
-        if a.gone_at > 0 || a.sampled_at == 0 || a.idle_samples < detect::PAIR_IDLE_SAMPLES {
+        if a.gone_at > 0 || a.sampled_at == 0 || !detect::idle_enough(&a, now) {
             continue;
         }
         let d = Decision::load(st, &g.id);
-        if d.kept(now) || detect::busy_relative(st, &g, &a) {
+        if d.kept(now) || d.snoozed(now) || detect::busy_relative(st, &g, &a) {
             continue;
         }
         let waiters = detect::waiters_of(st, &g);

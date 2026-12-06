@@ -29,6 +29,9 @@ pub struct ProcInfo {
     pub comm: String,
     /// True for a zombie: exited, not yet reaped by its parent.
     pub zombie: bool,
+    /// True for a stopped process (SIGSTOP, SIGTSTP, ctrl-Z): it runs again
+    /// only after SIGCONT.
+    pub stopped: bool,
 }
 
 /// Cumulative counters for one process.

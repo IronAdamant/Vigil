@@ -13,6 +13,16 @@ use std::path::Path;
 /// Idle samples (30 s apart) before a waited-on group with no expectation is
 /// brought to the main agent: one minute.
 pub const PAIR_IDLE_SAMPLES: u64 = 2;
+
+/// Idle long enough to bring to the main agent: `PAIR_IDLE_SAMPLES` idle
+/// samples and as long in time. Samples also come early, when a member of any
+/// watched group exits (at most every `min_window`), so counting samples
+/// alone made "a minute" about 15 s when many short tasks finished together
+/// (adversarial run 2, 6 Dec).
+pub fn idle_enough(a: &Activity, now: u64) -> bool {
+    a.idle_samples >= PAIR_IDLE_SAMPLES
+        && a.idle_for(now) >= PAIR_IDLE_SAMPLES * activity::sample_secs()
+}
 /// Owned groups nobody waits on are reviewed after this long idle (maintainer's decision, 6 Dec).
 pub const LEFTOVER_REVIEW_SECS: u64 = 45 * 60;
 /// Groups of an ended session are killed this long after it ended (section 9).
@@ -396,9 +406,9 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         let server = !a.listening.is_empty();
         if !waiters.is_empty() {
             let due = if d.expect_secs > 0 {
-                running >= d.expect_secs && a.idle_samples >= PAIR_IDLE_SAMPLES
+                running >= d.expect_secs && idle_enough(&a, now)
             } else {
-                a.idle_samples >= PAIR_IDLE_SAMPLES
+                idle_enough(&a, now)
             };
             if due {
                 let key = format!("idle@{}@{}@{}", g.id, a.last_active, d.expect_secs);
@@ -418,7 +428,7 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
             }
             continue;
         }
-        if d.expect_secs > 0 && running >= d.expect_secs && a.idle_samples >= PAIR_IDLE_SAMPLES {
+        if d.expect_secs > 0 && running >= d.expect_secs && idle_enough(&a, now) {
             let key = format!("idle@{}@{}@{}", g.id, a.last_active, d.expect_secs);
             if scope.include_told || !told(st, &key) {
                 out.push(mk(
@@ -531,4 +541,29 @@ fn unresolved(st: &Store, g: &Group, now: u64) {
 /// Whether `pid` with `start_us` is still the same process.
 pub fn same_process(pid: i32, start_us: u64) -> bool {
     sys::info(pid).is_some_and(|p| p.start_us == start_us)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_minute_means_a_minute() {
+        // Two idle samples taken close together (members of other groups
+        // exiting) are not yet a minute.
+        let a = Activity {
+            idle_samples: 2,
+            last_active: 1000,
+            ..Activity::default()
+        };
+        if activity::sample_secs() == activity::SAMPLE_SECS {
+            assert!(!idle_enough(&a, 1015));
+            assert!(idle_enough(&a, 1060));
+        }
+        let one = Activity {
+            idle_samples: 1,
+            ..a
+        };
+        assert!(!idle_enough(&one, 5000));
+    }
 }

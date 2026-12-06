@@ -17,9 +17,15 @@ pub fn cut(s: &str, n: usize) -> String {
 }
 
 /// What "narrower" means for this group's shape, if Vigil can tell.
-pub fn hint(g: &Group, last: &[String]) -> Option<String> {
+pub fn hint(g: &Group, a: &Activity, last: &[String]) -> Option<String> {
     let cmd = g.command.to_lowercase();
     let out = last.join("\n").to_lowercase();
+    if !a.stopped.is_empty() {
+        return Some(format!(
+            "process {} is stopped by a signal (SIGSTOP or ctrl-Z) and will not go on by itself: send it SIGCONT if it should, otherwise kill it",
+            a.stopped.join(", ")
+        ));
+    }
     let summary = [
         "tests:",
         "ran all test suites",
@@ -30,9 +36,26 @@ pub fn hint(g: &Group, last: &[String]) -> Option<String> {
         "compiled successfully",
     ];
     if summary.iter().any(|s| out.contains(s)) {
-        return Some(
-            "its output already holds a final summary, so the results above are final; if you rerun it, add the runner's exit flag (--forceExit, --watch=false, `vitest run`)".into(),
-        );
+        let words = crate::shell::tokens(&cmd);
+        let has = |w: &str| {
+            words
+                .iter()
+                .any(|t| t == w || t.ends_with(&format!("/{w}")))
+        };
+        let flag = if has("jest") {
+            "if you rerun it, add --forceExit (--detectOpenHandles names what stays open)"
+        } else if has("vitest") {
+            "if you rerun it, use `vitest run`"
+        } else if has("mocha") || has("_mocha") {
+            "if you rerun it, add --exit"
+        } else if has("karma") {
+            "if you rerun it, add --single-run"
+        } else {
+            "something it opened (a server, socket, thread or child) keeps it from exiting"
+        };
+        return Some(format!(
+            "its output already holds a final summary, so the results above are final; {flag}"
+        ));
     }
     let watch = [
         "--watch",
@@ -58,6 +81,11 @@ pub fn hint(g: &Group, last: &[String]) -> Option<String> {
                 .into(),
         );
     }
+    if crate::shell::ends_in_sleep(&g.command) {
+        return Some(
+            "its last step is `sleep`: the steps before it finished and it is waiting out a timer, not working; decide whether that wait is still needed".into(),
+        );
+    }
     if !last.is_empty() {
         return Some("it stopped after making progress; rerun once with a time limit and its output in a file, then report".into());
     }
@@ -65,6 +93,9 @@ pub fn hint(g: &Group, last: &[String]) -> Option<String> {
 }
 
 fn signals(g: &Group, a: &Activity) -> String {
+    if a.sampled_at == 0 {
+        return "not sampled yet".into();
+    }
     let ports = if a.listening.is_empty() {
         "no listening port".to_string()
     } else {
@@ -80,7 +111,7 @@ fn signals(g: &Group, a: &Activity) -> String {
         );
     }
     let floor = if a.cpu_bp >= activity::CPU_FLOOR_BP && crate::shell::is_wait(&g.command) {
-        "a wait's own polling, not counted"
+        "a wait's own polling, not counted: under the 10 % floor for waits"
     } else {
         "under the 1 % floor"
     };
@@ -120,20 +151,36 @@ pub fn block(f: &Finding, now: u64) -> String {
     ));
     s.push_str(&format!("  why:       {}\n", f.reason));
     s.push_str(&format!("  command:   {}\n", cut(&g.command, 120)));
-    s.push_str(&format!(
-        "  running:   {}; last active {} ago ({})\n",
-        fmt_duration(now.saturating_sub(g.registered.min(now))),
-        fmt_duration(a.idle_for(now)),
-        if a.last_signal.is_empty() {
-            "start"
-        } else {
-            &a.last_signal
-        }
-    ));
+    if a.sampled_at == 0 {
+        // It ended (or was found) before Vigil's first sample: no clock yet.
+        s.push_str(&format!(
+            "  running:   {}; not sampled yet\n",
+            fmt_duration(now.saturating_sub(g.registered.min(now)))
+        ));
+    } else {
+        s.push_str(&format!(
+            "  running:   {}; last active {} ago ({})\n",
+            fmt_duration(now.saturating_sub(g.registered.min(now))),
+            fmt_duration(a.idle_for(now)),
+            if a.last_signal.is_empty() {
+                "start"
+            } else {
+                &a.last_signal
+            }
+        ));
+    }
     s.push_str(&format!("  now:       {}\n", signals(g, a)));
     let mut notes = Vec::new();
     if a.orphaned {
         notes.push("orphaned (parent is launchd)");
+    }
+    let stopped = if a.stopped.is_empty() {
+        String::new()
+    } else {
+        format!("stopped by a signal: {}", a.stopped.join(", "))
+    };
+    if !stopped.is_empty() {
+        notes.push(&stopped);
     }
     if a.output_unlinked {
         notes.push("its output file was deleted: nobody can read it");
@@ -157,7 +204,7 @@ pub fn block(f: &Finding, now: u64) -> String {
             s.push_str(&format!("    | {l}\n"));
         }
     }
-    if let Some(h) = hint(g, &last) {
+    if let Some(h) = hint(g, a, &last) {
         s.push_str(&format!("  narrower:  {h}\n"));
     }
     s.push_str(&format!(

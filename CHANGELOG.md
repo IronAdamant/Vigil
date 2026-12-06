@@ -2,6 +2,21 @@
 
 ## 0.1.0 (unreleased)
 
+Second adversarial run (SPEC.md section 17, 6 December 2026):
+
+- A check-in needs a full idle minute, not only two idle samples: early
+  samples on exits made it about 15 s.
+- `cd dir && nohup server & disown`, foreground or background, registers
+  the server it leaves behind.
+- Homebrew and Xcode Python are no longer skipped by `scan` as desktop apps.
+- A poll in a script file (`bash /path/poll.sh`) is read as a wait; a wait's
+  CPU counts as work above 10 % of a core (`make & wait`); a `for` loop with
+  `sleep` is a wait only if it can `break` or `exit`.
+- Stopped processes (SIGSTOP, ctrl-Z) are named, with the way out.
+- Runner-specific hints; a trailing `sleep` hint that is not given inside a
+  pipeline; "not sampled yet" for a group never sampled; snoozed groups
+  left out of `vigil stale`.
+
 - First version, macOS: SPEC.md milestones 1 to 3.
 - Watches process groups agents start: Claude Code background tasks,
   Monitors, and children a returned call detached with `&`, `nohup` or

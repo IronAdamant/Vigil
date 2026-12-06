@@ -27,10 +27,12 @@ new connection, and nobody holds the awaited file open for writing.
 - **Measures** every watched process group every 30 s (and when a member
   exits): growth of its output or any file it writes, CPU, disk, new
   connections. Any one means busy, and while a group is busy Vigil says
-  nothing. A wait's own polling CPU does not count. A group sharing its
-  output with a busy child that left its process group is busy too.
+  nothing. A wait's own polling (under 10 % of a core) does not count, and a
+  poll written into a script is read as one. A group sharing its output
+  with a busy child that left its process group is busy too. A process
+  stopped by a signal is named as stopped.
 - **Asks** the main agent when a decision is due:
-  - an agent waits on a group that has been idle for a minute (the pair);
+  - an agent waits on a group that has been idle for a full minute (the pair);
   - a group runs past the time the agent said it would take, and is idle;
   - a wait cannot complete: the pattern is absent and no process writes the file;
   - a leftover nobody waits on has been idle for 45 minutes;

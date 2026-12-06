@@ -56,6 +56,20 @@ fn excluded(ps: &[&ProcInfo]) -> bool {
     })
 }
 
+/// A desktop app (an editor, a browser helper), not work an agent left: an
+/// app bundle under `/Applications` or anything under `/System`. Homebrew's
+/// Python runs from `.../Python.app/Contents/MacOS/Python` and Xcode's from
+/// `/Applications/Xcode.app/Contents/Developer/...`; both are interpreters, so
+/// a bundle path alone is not enough (adversarial run 2, 6 Dec: an orphaned
+/// `python3 -m http.server` was never reported).
+pub fn desktop_app(command: &str) -> bool {
+    // Whole command: an app's own path may hold spaces ("Visual Studio Code.app").
+    command.starts_with("/System/")
+        || (command.starts_with("/Applications/")
+            && command.contains(".app/Contents/")
+            && !command.contains("/Contents/Developer/"))
+}
+
 fn known_pgids(st: &Store) -> BTreeMap<i32, String> {
     let mut m = BTreeMap::new();
     for g in Group::all(st) {
@@ -215,7 +229,7 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
             }
             let leader = snap.procs.get(&pgid);
             let (command, hash) = command_of(leader, ps);
-            if command.contains(".app/Contents/") || command.starts_with("/System/") {
+            if desktop_app(&command) {
                 continue;
             }
             let Some(cwd) = sys::cwd(ps[0].pid) else {
@@ -258,4 +272,22 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
         }
     }
     Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::desktop_app;
+
+    #[test]
+    fn interpreters_in_bundles_are_not_desktop_apps() {
+        assert!(desktop_app(
+            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron ."
+        ));
+        assert!(desktop_app(
+            "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder"
+        ));
+        assert!(!desktop_app("/opt/homebrew/Cellar/python@3.15/3.15.0_1/Frameworks/Python.framework/Versions/3.15/Resources/Python.app/Contents/MacOS/Python -m http.server 0"));
+        assert!(!desktop_app("/Applications/Xcode.app/Contents/Developer/Library/Frameworks/Python3.framework/Versions/3.9/Resources/Python.app/Contents/MacOS/Python x.py"));
+        assert!(!desktop_app("node server.js"));
+    }
 }

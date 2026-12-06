@@ -85,6 +85,7 @@ const FDTYPE_VNODE: u32 = 1;
 const FDTYPE_SOCKET: u32 = 2;
 const FDTYPE_PIPE: u32 = 6;
 
+const SSTOP: u32 = 4;
 const SZOMB: u32 = 5;
 const FWRITE: u32 = 2;
 const SOCKINFO_TCP: i32 = 2;
@@ -165,6 +166,7 @@ pub fn info(pid: i32) -> Option<ProcInfo> {
         start_us: sec * 1_000_000 + usec,
         comm: cstr(&b[48..64]),
         zombie: rd_u32(&b, 4) == SZOMB,
+        stopped: rd_u32(&b, 4) == SSTOP,
     })
 }
 

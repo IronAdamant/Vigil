@@ -117,6 +117,52 @@ pub fn detaches(cmd: &str) -> bool {
     })
 }
 
+/// The command's last step is a plain `sleep` after the others finished
+/// (`make && sleep 300`, `x; sleep 9`), `#` comments left out. Not when the
+/// sleep reads a pipe (`grep -r . | sleep 600`): the steps of a pipeline run
+/// together, and the one before it is blocked, not finished (adversarial
+/// run 2, 6 Dec).
+pub fn ends_in_sleep(cmd: &str) -> bool {
+    let t = tokens(cmd);
+    let prefix = |w: &str| {
+        matches!(
+            w,
+            "do" | "then" | "else" | "!" | "{" | "time" | "nohup" | "exec" | "command" | "builtin"
+        ) || w.contains('=')
+    };
+    let Some(i) = command_words(&t)
+        .into_iter()
+        .filter(|&i| !prefix(&t[i]))
+        .last()
+    else {
+        return false;
+    };
+    if t[i] != "sleep" {
+        return false;
+    }
+    let before = t[..i].iter().rev().find(|w| is_operator(w));
+    !before.is_some_and(|op| op == "|" || op == "|&")
+}
+
+/// Folders the command changes into (`cd DIR`, `pushd DIR`, in command
+/// position), as written: a child it detaches there runs in that folder, not
+/// in the hook's `cwd` (adversarial run 2, 6 Dec:
+/// `cd sample && nohup server & disown` was never registered).
+pub fn cd_dirs(cmd: &str) -> Vec<String> {
+    let t = tokens(cmd);
+    let mut out = Vec::new();
+    for i in command_words(&t) {
+        if matches!(t[i].as_str(), "cd" | "pushd") {
+            if let Some(d) = t.get(i + 1) {
+                if !is_operator(d) && !d.starts_with('-') && !d.is_empty() {
+                    out.push(d.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The agent's own command inside Claude Code's Bash wrapper
 /// (`zsh -c 'source <snapshot> ... && eval '<command>' < /dev/null && pwd -P >| ...'`),
 /// from the wrapper's argv. Other argv is joined as it is.
@@ -141,20 +187,75 @@ pub fn runs_vigil_watch(cmd: &str) -> bool {
     })
 }
 
-/// The command and any script handed to a shell with `-c` inside it.
+/// The text of a script the command runs by absolute path (`bash /x/run.sh`,
+/// `/x/run.sh`): a small regular file, read, never run. Agents write their
+/// polls into scripts too (adversarial run 2, 6 Dec: `bash wait-for-done.sh`
+/// polled at about 1 % of a core and read as busy).
+fn script_text(t: &[String]) -> Vec<String> {
+    const MAX: u64 = 64 * 1024;
+    let shells = ["sh", "bash", "zsh", "dash", "ksh"];
+    let mut paths = Vec::new();
+    for i in command_words(t) {
+        let prog = t[i].rsplit('/').next().unwrap_or("");
+        if shells.contains(&prog) {
+            if let Some(p) = t[i + 1..]
+                .iter()
+                .take_while(|w| !is_operator(w))
+                .find(|w| !w.starts_with('-'))
+            {
+                if t[i + 1..].first().map(String::as_str) != Some("-c") {
+                    paths.push(p.clone());
+                }
+            }
+        } else if t[i].ends_with(".sh") {
+            paths.push(t[i].clone());
+        }
+    }
+    paths
+        .into_iter()
+        .filter(|p| p.starts_with('/'))
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok()?;
+            (m.is_file() && m.len() <= MAX)
+                .then(|| std::fs::read_to_string(&p).ok())
+                .flatten()
+        })
+        .collect()
+}
+
+/// The command, any script handed to a shell with `-c` inside it, and the
+/// text of a script file it runs.
 fn layers(cmd: &str) -> Vec<String> {
-    let mut out = vec![cmd.to_string()];
+    let mut out = Vec::new();
+    layers_into(cmd, 0, &mut out);
+    out
+}
+
+/// At most `MAX_LAYERS` texts, at most `MAX_DEPTH` deep: a script that runs
+/// itself (or two that run each other) must end, and a stack overflow would
+/// abort a hook, which no `catch_unwind` stops (fuzz, adversarial run 2).
+const MAX_LAYERS: usize = 4;
+const MAX_DEPTH: usize = 3;
+
+fn layers_into(cmd: &str, depth: usize, out: &mut Vec<String>) {
+    if out.len() >= MAX_LAYERS {
+        return;
+    }
+    out.push(cmd.to_string());
+    if depth >= MAX_DEPTH {
+        return;
+    }
     let t = tokens(cmd);
+    for text in script_text(&t) {
+        layers_into(&text, depth + 1, out);
+    }
     for (i, w) in t.iter().enumerate() {
         if w == "-c" && i > 0 && t[i - 1].ends_with("sh") {
             if let Some(inner) = t.get(i + 1) {
-                if out.len() < 4 {
-                    out.extend(layers(inner));
-                }
+                layers_into(inner, depth + 1, out);
             }
         }
     }
-    out
 }
 
 /// A command that waits: an until-loop, a while-loop with sleep, `wait`,
@@ -212,7 +313,11 @@ fn is_wait_flat(cmd: &str) -> bool {
     let pos = command_words(&t);
     let has = |w: &str| pos.iter().any(|&i| t[i] == w);
     has("until")
-        || ((has("while") || has("for")) && has("sleep"))
+        || (has("while") && has("sleep"))
+        // A `for` loop with a sleep is a poll only when it can end on a
+        // condition; without `break` or `exit` it is a rate-limited batch
+        // doing real work between sleeps (adversarial run 2, 6 Dec).
+        || (has("for") && has("sleep") && (has("break") || has("exit") || has("return")))
         || has("wait")
         || has("inotifywait")
         || has("fswatch")
@@ -334,6 +439,38 @@ pub fn literal(pattern: &str) -> bool {
 }
 
 #[cfg(test)]
+mod cd_tests {
+    use super::cd_dirs;
+
+    #[test]
+    fn a_trailing_sleep_but_not_a_piped_one() {
+        use super::ends_in_sleep;
+        assert!(ends_in_sleep(
+            "cd x && echo hi | wc -c && sleep 420 # 'a' `b`"
+        ));
+        assert!(ends_in_sleep("FOO=1 nohup sleep 9"));
+        assert!(ends_in_sleep("sleep 9"));
+        assert!(!ends_in_sleep("sleep 5; make"));
+        assert!(!ends_in_sleep("grep -rh . docs | sleep 600"));
+        assert!(!ends_in_sleep("echo sleep"));
+    }
+
+    #[test]
+    fn cd_targets_in_command_position() {
+        assert_eq!(
+            cd_dirs("cd /a/b && nohup python3 -m http.server & disown"),
+            ["/a/b"]
+        );
+        assert_eq!(
+            cd_dirs("cd \"/x y/Chapter 01\" && make; pushd ../z"),
+            ["/x y/Chapter 01", "../z"]
+        );
+        assert!(cd_dirs("echo cd /nope; cd -").is_empty());
+        assert!(cd_dirs("grep cd file").is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn words_and_comments_are_not_waits() {
@@ -351,10 +488,42 @@ mod tests {
             "for i in $(seq 1 240); do if curl -s -m 1 http://localhost:5173; then break; fi; sleep 1; done"
         ));
         assert!(!super::is_wait("for f in *.rs; do wc -l $f; done"));
+        assert!(!super::is_wait(
+            "for i in $(seq 1 40); do find . -name '*.cpp' | xargs cat | shasum >/dev/null; sleep 20; done"
+        ));
         assert!(super::is_wait("tail -F log > out.txt"));
         assert!(!super::detaches("clocks = <&clks 111>;"));
         assert!(super::detaches("sleep 5 &"));
         assert_eq!(super::tokens("a # b c\nd"), vec!["a", "\n", "d"]);
+    }
+
+    #[test]
+    fn a_script_is_read_not_run() {
+        let dir = std::env::temp_dir().join(format!("vigil-script-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let poll = dir.join("poll.sh");
+        std::fs::write(
+            &poll,
+            "rm -f /tmp/x.log\nuntil grep -q DONE /tmp/x.log 2>/dev/null; do sleep 2; done\n",
+        )
+        .unwrap();
+        let batch = dir.join("batch.sh");
+        std::fs::write(&batch, "for i in 1 2 3; do make; sleep 20; done\n").unwrap();
+        let p = poll.display().to_string();
+        assert!(super::is_wait(&format!("bash {p}")));
+        assert!(super::is_wait(&format!("cd /x && /bin/sh -e {p}")));
+        assert!(super::is_wait(&p));
+        let fw = super::file_wait(&format!("bash {p}")).unwrap();
+        assert_eq!(fw.pattern, "DONE");
+        assert!(!super::is_wait(&format!("bash {}", batch.display())));
+        assert!(!super::is_wait("bash missing/relative.sh"));
+        // A script that runs itself ends.
+        let me = dir.join("me.sh");
+        std::fs::write(&me, format!("bash {}\n", me.display())).unwrap();
+        assert!(!super::is_wait(&format!("bash {}", me.display())));
+        let deep = "bash -c ".repeat(20_000);
+        assert!(!super::is_wait(&deep));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

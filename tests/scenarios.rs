@@ -174,11 +174,13 @@ impl Env {
         self.hook("stop", &self.base_json("Stop", &rest));
     }
 
-    /// Run `vigil stale` once a second until `pred` holds, or panic.
+    /// Run `vigil stale` for this scenario's session once a second until
+    /// `pred` holds, or panic. Scoped: an unscoped stale also reports the
+    /// machine's other sessions (a live agent's tasks failed these tests).
     fn stale_until(&self, secs: u64, pred: impl Fn(&str) -> bool) -> String {
         let end = Instant::now() + Duration::from_secs(secs);
         loop {
-            let (_, out, _) = self.vigil(&["stale"]);
+            let (_, out, _) = self.vigil(&["stale", "--session", &self.sid]);
             if pred(&out) {
                 return out;
             }
@@ -237,7 +239,7 @@ fn busy_output_is_silent_even_when_waited_on() {
     let c = e.task("tbusy", &fx("busy"));
     e.main_waits_on(&["tbusy"]);
     e.samples(5);
-    let (_, out, _) = e.vigil(&["stale"]);
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
     assert!(!out.contains("tbusy"), "busy group reported:\n{out}");
     assert!(e.state_of("tbusy").starts_with("busy"));
     reap(c);
@@ -251,7 +253,7 @@ fn cpu_bound_without_output_is_busy() {
     e.main_waits_on(&["tspin"]);
     e.samples(4);
     assert!(e.state_of("tspin").starts_with("busy"));
-    let (_, out, _) = e.vigil(&["stale"]);
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
     assert!(!out.contains("tspin"), "{out}");
     reap(c);
 }
@@ -284,7 +286,10 @@ fn dead_producer_means_cannot_arrive() {
     assert!(!e.state_of("twait").contains("cannot"));
     let out = e.stale_until(40, |o| o.contains("cannot-arrive"));
     assert!(out.contains("twait"), "{out}");
-    assert!(out.contains("no process has logs/ingest.log open for writing"));
+    assert!(
+        out.contains("no process has logs/ingest.log open for writing"),
+        "{out}"
+    );
     assert!(out.contains("it is a wait, not work"), "{out}");
     // Its polling is not activity: under the floor, or (over these short
     // test windows, where process starts weigh more) not counted.
@@ -538,7 +543,7 @@ fn append_producer_is_not_cannot_arrive() {
     );
     e.main_waits_on(&["twaitp"]);
     for _ in 0..7 {
-        let (_, out, _) = e.vigil(&["stale"]);
+        let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
         assert!(!out.contains("cannot-arrive"), "{out}");
         pause(1100);
     }
@@ -562,7 +567,7 @@ fn own_log_writer_is_busy() {
         "{}",
         e.state_of("tlog")
     );
-    let (_, out, _) = e.vigil(&["stale"]);
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
     assert!(!out.contains("tlog"), "{out}");
     reap(c);
 }
@@ -580,7 +585,7 @@ fn work_in_a_setsid_child_keeps_the_parent_busy() {
     let c = e.task("tparent", &script);
     e.main_waits_on(&["tparent"]);
     for _ in 0..6 {
-        let (_, out, _) = e.vigil(&["stale"]);
+        let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
         assert!(!out.contains("vigil: tparent"), "{out}");
         pause(1100);
     }
@@ -664,5 +669,98 @@ fn a_check_in_is_delivered_once_across_channels() {
     let prompt = ",\"prompt\":\"<task-notification><task-id>bwatch</task-id><status>completed</status></task-notification>\"";
     let ctx = e.hook("prompt-submit", &e.base_json("UserPromptSubmit", prompt));
     assert!(!ctx.contains("tonce"), "delivered twice: {ctx}");
+    reap(c);
+}
+
+// A background command that `cd`s elsewhere and detaches (`cd dir && nohup
+// server &`): its task shell returns at once, the child outlives it in
+// another folder and never touches the task file. A later hook call finds it
+// (adversarial run 2, 6 Dec).
+#[test]
+fn a_background_detach_into_another_folder_is_found() {
+    let mut e = Env::new("bgdetach");
+    let there = e.dir.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&there).unwrap();
+    let cmd = format!(
+        "cd {} && nohup {} >/dev/null 2>&1 &",
+        there.display(),
+        fx("serve")
+    );
+    let input = format!(
+        ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-bg\",\"tool_input\":{{\"command\":{},\"description\":\"detached server\",\"run_in_background\":true}}",
+        json_str(&cmd)
+    );
+    e.hook("pre-tool", &e.base_json("PreToolUse", &input));
+    let out = e.output_path("tbg");
+    let f = std::fs::File::create(&out).unwrap();
+    let mut sh = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&cmd)
+        .current_dir(&e.dir)
+        .env("PATH", format!("{}:/usr/bin:/bin", bin_dir().display()))
+        .stdin(Stdio::null())
+        .stdout(f.try_clone().unwrap())
+        .stderr(f)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pgid = sh.id() as i32;
+    e.pgids.push(pgid);
+    let post = format!(
+        "{input},\"tool_response\":{{\"backgroundTaskId\":\"tbg\",\"backgroundOutputPath\":\"{}\"}}",
+        out.display()
+    );
+    e.hook("post-tool", &e.base_json("PostToolUse", &post));
+    sh.wait().unwrap();
+    pause(2200);
+    let read = ",\"tool_name\":\"Read\",\"tool_use_id\":\"tu-r\",\"tool_input\":{\"file_path\":\"/x\"},\"tool_response\":{}";
+    e.hook("post-tool", &e.base_json("PostToolUse", read));
+    let st = e.store();
+    let g = Group::all(&st)
+        .into_iter()
+        .find(|g| g.class == "detached")
+        .unwrap_or_else(|| panic!("not registered: {:?}", Group::all(&st)));
+    assert_eq!(g.pgid, pgid);
+    assert_eq!(g.purpose, "detached server");
+    let child = g.members[0].pid;
+    let (code, out, err) = e.vigil(&["kill", &g.id]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!alive(child));
+}
+
+// A process stopped by a signal is named as stopped, with the way out.
+#[test]
+fn a_stopped_process_is_named() {
+    let mut e = Env::new("stopped");
+    let c = e.task("tstop", "sleep 600");
+    e.samples(1);
+    let pgid = c.id() as i32;
+    let ok = Command::new("/bin/kill")
+        .args(["-STOP", &format!("-{pgid}")])
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    e.samples(2);
+    let (_, out, _) = e.vigil(&["show", "tstop"]);
+    assert!(out.contains("stopped by a signal"), "{out}");
+    assert!(out.contains("SIGCONT"), "{out}");
+    let (code, out, err) = e.vigil(&["kill", "tstop"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!alive(pgid));
+    reap(c);
+}
+
+// Work inside a wait (`spin & wait`, a build script ending in `wait`) is
+// busy: a wait's CPU is discounted only at polling levels (adversarial run 2,
+// 6 Dec).
+#[test]
+fn work_inside_a_wait_is_busy() {
+    let mut e = Env::new("waitwork");
+    let c = e.task("twspin", &format!("{} & wait", fx("spin")));
+    e.main_waits_on(&["twspin"]);
+    e.samples(4);
+    assert_eq!(e.state_of("twspin"), "busy");
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(!out.contains("twspin"), "{out}");
     reap(c);
 }

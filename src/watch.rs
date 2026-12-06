@@ -190,6 +190,16 @@ fn watched(st: &Store, scope: &Scope, snap: &crate::procs::Snapshot, now: u64) -
     (pids, monitors)
 }
 
+fn detach_pending(st: &Store, sid: &str, now: u64) -> bool {
+    let prefix = format!("{sid}-");
+    st.list("pending").iter().any(|n| {
+        n.starts_with(&prefix)
+            && st.read("pending", n).is_some_and(|p| {
+                store::b(&p, "background") && now.saturating_sub(store::u(&p, "at")) < 60
+            })
+    })
+}
+
 /// Findings, after a scan for children that left their group (`setsid`,
 /// `start_new_session`) while still writing to its output: a busy one makes
 /// its parent busy by proxy (`detect::busy_relative`). The scan runs only
@@ -239,6 +249,9 @@ pub fn watch(st: &Store, opts: &Options) -> Outcome {
     loop {
         let round = Instant::now();
         let now = store::now();
+        if let Some(s) = &opts.session {
+            crate::hook::settle_pending(st, s, now);
+        }
         let snap = match detect::sample_all(st, now) {
             Ok(s) => s,
             Err(e) => return out(format!("vigil: cannot read processes: {e}"), 2),
@@ -274,7 +287,12 @@ pub fn watch(st: &Store, opts: &Options) -> Outcome {
         if opts.once {
             return out("vigil: nothing needs a decision.".into(), 0);
         }
-        let (pids, pending) = watched(st, &scope, &snap, now);
+        let (pids, mut pending) = watched(st, &scope, &snap, now);
+        // A background command that detached may still leave children to
+        // find (hook::settle_pending): give it its first minute.
+        if let Some(s) = &opts.session {
+            pending |= detach_pending(st, s, now);
+        }
         if pids.is_empty() && !pending {
             empty_rounds += 1;
             // Two rounds, so a watcher started just before its task is

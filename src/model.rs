@@ -211,6 +211,8 @@ pub struct Activity {
     pub alive: Vec<String>,
     pub output_unlinked: bool,
     pub orphaned: bool,
+    /// Pids stopped by a signal at the last sample.
+    pub stopped: Vec<String>,
     pub gone_at: u64,
     /// Last CPU share over the last window, in hundredths of a percent.
     pub cpu_bp: u64,
@@ -237,6 +239,7 @@ impl Activity {
                 alive: strs(&v, "alive"),
                 output_unlinked: b(&v, "output_unlinked"),
                 orphaned: b(&v, "orphaned"),
+                stopped: strs(&v, "stopped"),
                 gone_at: u(&v, "gone_at"),
                 cpu_bp: u(&v, "cpu_bp"),
                 told: strs(&v, "told"),
@@ -268,6 +271,7 @@ impl Activity {
                 ("alive", str_array(&self.alive)),
                 ("output_unlinked", Value::Bool(self.output_unlinked)),
                 ("orphaned", Value::Bool(self.orphaned)),
+                ("stopped", str_array(&self.stopped)),
                 ("gone_at", Value::uint(self.gone_at)),
                 ("cpu_bp", Value::uint(self.cpu_bp)),
                 ("told", str_array(&self.told)),

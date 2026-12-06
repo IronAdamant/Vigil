@@ -154,7 +154,7 @@ pub fn kill(st: &Store, req: &Request) -> Result<Report, String> {
 
     // Announce in its own output, before the signal (section 7 step 2).
     let last = activity::last_output(&g, &a, 5);
-    let hint = evidence::hint(&g, &last).unwrap_or_default();
+    let hint = evidence::hint(&g, &a, &last).unwrap_or_default();
     let who = who(req.by);
     let unowned = if g.owned() {
         ""

@@ -12,6 +12,11 @@ use crate::sys::{self, Fd};
 
 /// CPU floor, in hundredths of a percent of one core (1 %).
 pub const CPU_FLOOR_BP: u64 = 100;
+/// The floor for a wait command: its polling costs about 1 to 3 % of a core
+/// (process starts), so CPU under 10 % is the poll, not work. Above it, work
+/// runs inside the wait (`make -j & wait`, a build script ending in `wait`):
+/// busy (adversarial run 2, 6 Dec: 230 sample scripts read as waits).
+pub const WAIT_CPU_FLOOR_BP: u64 = 1000;
 /// Shortest window between two samples, seconds.
 pub const MIN_WINDOW: u64 = 5;
 /// The watcher's sample period, seconds (SPEC.md section 4).
@@ -207,7 +212,12 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
     // A wait's own CPU is its polling (on macOS a `grep; sleep 2` loop costs
     // about 0.85 % of a core in process starts alone), not work: for a wait
     // command, CPU is not activity.
-    let cpu_busy = cpu_bp >= CPU_FLOOR_BP && !crate::shell::is_wait(&g.command);
+    let floor = if crate::shell::is_wait(&g.command) {
+        WAIT_CPU_FLOOR_BP
+    } else {
+        CPU_FLOOR_BP
+    };
+    let cpu_busy = cpu_bp >= floor;
     let disk_busy = disk_delta > 0;
 
     if first {
@@ -258,6 +268,12 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
     a.conns = conns;
     a.listening = listening;
     a.orphaned = snap.orphaned(g.pgid);
+    a.stopped = snap
+        .group(g.pgid)
+        .iter()
+        .filter(|p| p.stopped)
+        .map(|p| p.pid.to_string())
+        .collect();
     let _ = a.save(st);
     a
 }

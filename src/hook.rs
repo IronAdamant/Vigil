@@ -239,7 +239,16 @@ fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now
         let _ = st.write(
             "pending",
             &pending_name(sid, &tid),
-            &Value::obj(vec![("at", Value::uint(now))]),
+            &Value::obj(vec![
+                ("at", Value::uint(now)),
+                ("session", Value::str(sid)),
+                ("agent", Value::str(agent)),
+                ("agent_type", Value::str(agent_type)),
+                ("cwd", Value::str(s(v, "cwd"))),
+                ("command", Value::str(&cmd)),
+                ("purpose", Value::str(s(&input, "description"))),
+                ("background", Value::Bool(background)),
+            ]),
         );
     }
     if !background && shell::is_wait(&cmd) {
@@ -265,7 +274,7 @@ fn post_tool(
     let input = v.get("tool_input").cloned().unwrap_or(Value::Null);
     let resp = v.get("tool_response").cloned().unwrap_or(Value::Null);
     let tid = s(v, "tool_use_id");
-    let mut registered = false;
+    let mut registered = settle_pending(st, sid, now) > 0;
     if tool == "Bash" {
         let mut w = Waiter::load(st, sid, agent);
         if !w.in_wait_id.is_empty() && w.in_wait_id == tid {
@@ -385,9 +394,26 @@ pub fn register_detached(
 ) -> usize {
     let Ok(snap) = Snapshot::take() else { return 0 };
     let since_us = pre.saturating_sub(1) * 1_000_000;
-    let cwd_real = std::fs::canonicalize(cwd)
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| cwd.to_string());
+    let real = |p: &std::path::Path| {
+        std::fs::canonicalize(p)
+            .map(|c| c.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+    };
+    // The call's folder, and every folder the command `cd`s into.
+    let mut folders = vec![cwd.to_string(), real(std::path::Path::new(cwd))];
+    for d in shell::cd_dirs(cmd) {
+        let p = if let Some(rest) = d.strip_prefix("~/") {
+            std::env::var_os("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(rest))
+                .unwrap_or_default()
+        } else {
+            std::path::Path::new(cwd).join(&d)
+        };
+        if !p.as_os_str().is_empty() {
+            folders.push(real(&p));
+        }
+    }
+    folders.retain(|f| !f.is_empty());
     let mut groups: std::collections::BTreeMap<i32, Vec<&sys::ProcInfo>> = Default::default();
     for p in snap.mine() {
         if p.start_us < since_us
@@ -398,7 +424,7 @@ pub fn register_detached(
         if snap.procs.contains_key(&p.pgid) {
             continue; // its group leader is alive: not left behind
         }
-        let here = sys::cwd(p.pid).is_some_and(|c| c == cwd_real || c == cwd);
+        let here = sys::cwd(p.pid).is_some_and(|c| folders.contains(&c));
         let ours = sys::fds(p.pid).is_some_and(|f| {
             procs::outputs(&f)
                 .iter()
@@ -444,6 +470,57 @@ pub fn register_detached(
         if g.save(st).is_ok() {
             activity::sample(st, &g, &snap, now);
             n += 1;
+        }
+    }
+    n
+}
+
+/// How long a background command that detaches is watched for children it
+/// left behind.
+const PENDING_SECS: u64 = 600;
+
+/// Background commands that detach (`cd dir && nohup server & disown` with
+/// run_in_background): their task shell returns at once and its children
+/// outlive it in a group whose leader is gone, often never touching the task
+/// file. Nothing is left to find at PostToolUse, so the pending record stays
+/// and each later hook call and watcher round looks again: orphaned groups
+/// started since the command, in its folders. Cheap when nothing is pending
+/// (one directory read). Returns how many groups it registered.
+pub fn settle_pending(st: &Store, sid: &str, now: u64) -> usize {
+    let prefix = format!("{sid}-");
+    let mut n = 0;
+    for name in st.list("pending") {
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        let Some(p) = st.read("pending", &name) else {
+            continue;
+        };
+        let at = u(&p, "at");
+        let age = now.saturating_sub(at);
+        if !store::b(&p, "background") {
+            // A foreground call's record is settled by its own PostToolUse;
+            // one left behind (the call was cut off) is dropped.
+            if age > PENDING_SECS {
+                st.remove("pending", &name);
+            }
+            continue;
+        }
+        if age >= 2 {
+            n += register_detached(
+                st,
+                sid,
+                &s(&p, "agent"),
+                &s(&p, "agent_type"),
+                &s(&p, "cwd"),
+                &s(&p, "command"),
+                &s(&p, "purpose"),
+                at,
+                now,
+            );
+        }
+        if age > PENDING_SECS {
+            st.remove("pending", &name);
         }
     }
     n
