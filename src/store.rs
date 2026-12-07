@@ -28,13 +28,19 @@ pub fn now() -> u64 {
 }
 
 /// The state folder: `VIGIL_STATE_DIR`, else `$XDG_STATE_HOME/vigil`, else
-/// `~/.local/state/vigil`.
+/// `~/.local/state/vigil` (on Windows `%LOCALAPPDATA%\vigil`: `HOME` is set
+/// in Git Bash and not in PowerShell, and both must find the same folder).
 pub fn state_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("VIGIL_STATE_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
     }
     if let Some(d) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(d).join("vigil");
+    }
+    if cfg!(windows) {
+        if let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
+            return PathBuf::from(d).join("vigil");
+        }
     }
     let home = std::env::var_os("HOME").unwrap_or_default();
     PathBuf::from(home).join(".local/state/vigil")

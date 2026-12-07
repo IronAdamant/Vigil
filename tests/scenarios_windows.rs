@@ -1,0 +1,994 @@
+//! SPEC.md section 15 on Windows: the scenarios of `tests/scenarios.rs` that
+//! have a Windows form, run against `tests/fixtures/stall.rs` (the `stall`
+//! example: no C compiler is needed). Tasks are started the way Claude Code
+//! starts a Bash call there: Git Bash with no window, so with a console of
+//! its own, output to the task file. Without Git Bash the scenarios are
+//! skipped with a note.
+#![cfg(all(windows, target_pointer_width = "64"))]
+
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use vigil::model::{Group, Session};
+use vigil::store::Store;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// A folder path as Windows reports it (no `\\?\`).
+fn plain(p: &Path) -> PathBuf {
+    PathBuf::from(vigil::paths::native(&p.to_string_lossy()))
+}
+
+fn tmp() -> PathBuf {
+    plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+}
+
+/// The compiled fixture: the `stall` example, which `cargo test` builds
+/// beside Vigil. A run of this test file alone (`cargo test --test ...`)
+/// does not build examples, so it is built here (a no-op when fresh).
+fn stall() -> &'static Path {
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    EXE.get_or_init(|| {
+        let profile = Path::new(env!("CARGO_BIN_EXE_vigil")).parent().unwrap();
+        let exe = plain(&profile.join("examples").join("stall.exe"));
+        // Always: a run of this file alone does not rebuild examples, and a
+        // stale fixture lacks the newer shapes (it hung a test, 8 Dec).
+        {
+            let mut c = Command::new(env!("CARGO"));
+            c.args(["build", "--locked", "--example", "stall"])
+                .current_dir(env!("CARGO_MANIFEST_DIR"));
+            if profile.file_name().is_some_and(|n| n == "release") {
+                c.arg("--release");
+            }
+            let ok = c.status().expect("cargo runs").success();
+            assert!(ok && exe.is_file(), "the fixture builds at {exe:?}");
+        }
+        exe
+    })
+}
+
+/// `stall <shape>` as a Bash command.
+fn fx(shape: &str) -> String {
+    format!(
+        "'{}' {shape}",
+        stall().display().to_string().replace('\\', "/")
+    )
+}
+
+/// Git Bash, if it is installed.
+fn bash() -> Option<&'static Path> {
+    static BASH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    BASH.get_or_init(|| {
+        let mut places: Vec<PathBuf> = Vec::new();
+        for var in ["ProgramFiles", "ProgramW6432", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(var) {
+                let root = PathBuf::from(root);
+                places.push(root.join(r"Git\bin\bash.exe"));
+                places.push(root.join(r"Programs\Git\bin\bash.exe"));
+            }
+        }
+        let found = places.into_iter().find(|p| p.is_file());
+        if found.is_none() {
+            eprintln!("Git Bash is not installed: the Windows scenarios are skipped");
+        }
+        found
+    })
+    .as_deref()
+}
+
+fn pause(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// One scenario: a project folder, a state folder, a session, and the
+/// processes it started (ended on drop).
+struct Env {
+    dir: PathBuf,
+    state: PathBuf,
+    sid: String,
+    pgids: Vec<i32>,
+}
+
+impl Env {
+    /// `None` when Git Bash is missing.
+    fn new(name: &str) -> Option<Env> {
+        bash()?;
+        let root = tmp().join(format!("scenario-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("project");
+        let state = root.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let e = Env {
+            dir,
+            state,
+            sid: format!("sess-{name}"),
+            pgids: Vec::new(),
+        };
+        e.hook("session-start", &e.base_json("SessionStart", ""));
+        Some(e)
+    }
+
+    fn store(&self) -> Store {
+        Store::at(&self.state)
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_vigil"));
+        c.env("VIGIL_STATE_DIR", &self.state)
+            .env("VIGIL_SAMPLE_SECS", "1")
+            // The test process stands in for Claude Code: the session is
+            // alive while the test runs.
+            .env("CLAUDE_PID", std::process::id().to_string())
+            .env_remove("CLAUDECODE")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .current_dir(&self.dir);
+        c
+    }
+
+    fn vigil(&self, args: &[&str]) -> (i32, String, String) {
+        let o = self.cmd().args(args).output().unwrap();
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    }
+
+    fn hook(&self, event: &str, input: &str) -> String {
+        let mut c = self.cmd();
+        c.args(["hook", event])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let o = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        assert!(
+            !input.contains("\"tool_name\"") || text != "{}" || !input.contains("backgroundTaskId"),
+            "the hook did not take its input: {input}"
+        );
+        text
+    }
+
+    fn base_json(&self, event: &str, rest: &str) -> String {
+        format!(
+            "{{\"session_id\":\"{}\",\"cwd\":{},\"hook_event_name\":\"{event}\"{rest}}}",
+            self.sid,
+            json_str(&self.dir.display().to_string())
+        )
+    }
+
+    /// Where Claude Code on Windows keeps a task's output:
+    /// `<tmp>\claude\<project>\<session>\tasks\<task>.output`.
+    fn output_path(&self, task: &str) -> PathBuf {
+        let d = self
+            .dir
+            .parent()
+            .unwrap()
+            .join(format!(r"claude\project\{}\tasks", self.sid));
+        std::fs::create_dir_all(&d).unwrap();
+        d.join(format!("{task}.output"))
+    }
+
+    /// A Git Bash running `script` with no window, in the project folder.
+    fn shell(&self, script: &str) -> Command {
+        let mut c = Command::new(bash().unwrap());
+        c.arg("-c")
+            .arg(script)
+            .current_dir(&self.dir)
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        c
+    }
+
+    /// Start `script` the way Claude Code starts a background Bash call,
+    /// then let the PostToolUse hook register it.
+    fn task(&mut self, task: &str, script: &str) -> Child {
+        let out = self.output_path(task);
+        let f = std::fs::File::create(&out).unwrap();
+        let child = self
+            .shell(script)
+            .stdout(f.try_clone().unwrap())
+            .stderr(f)
+            .spawn()
+            .unwrap();
+        let rest = format!(
+            ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-{task}\",\"tool_input\":{{\"command\":{},\"description\":\"{task} fixture\",\"run_in_background\":true}},\"tool_response\":{{\"backgroundTaskId\":\"{task}\",\"backgroundOutputPath\":{}}}",
+            json_str(script),
+            json_str(&out.display().to_string())
+        );
+        self.hook("post-tool", &self.base_json("PostToolUse", &rest));
+        child
+    }
+
+    /// The main agent stops with these tasks running: it waits on them.
+    fn main_waits_on(&self, tasks: &[&str]) {
+        let list: Vec<String> = tasks
+            .iter()
+            .map(|t| format!("{{\"id\":\"{t}\",\"status\":\"running\"}}"))
+            .collect();
+        let rest = format!(",\"background_tasks\":[{}]", list.join(","));
+        self.hook("stop", &self.base_json("Stop", &rest));
+    }
+
+    /// Run `vigil stale` for this scenario's session once a second until
+    /// `pred` holds, or panic.
+    fn stale_until(&self, secs: u64, pred: impl Fn(&str) -> bool) -> String {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let (_, out, _) = self.vigil(&["stale", "--session", &self.sid]);
+            if pred(&out) {
+                return out;
+            }
+            assert!(Instant::now() < end, "timed out; last stale:\n{out}");
+            pause(1100);
+        }
+    }
+
+    fn state_of(&self, id: &str) -> String {
+        let (_, out, _) = self.vigil(&["list", "--all", "--json"]);
+        let v = vigil::json::parse(&out).unwrap();
+        v.get("groups")
+            .and_then(|g| g.as_array())
+            .unwrap()
+            .iter()
+            .find(|g| g.get("id").and_then(|i| i.as_str()) == Some(id))
+            .and_then(|g| g.get("state").and_then(|s| s.as_str()))
+            .unwrap_or("missing")
+            .to_string()
+    }
+
+    /// Sample `n` times, a little over a second apart.
+    fn samples(&self, n: usize) {
+        for _ in 0..n {
+            self.vigil(&["list"]);
+            pause(1100);
+        }
+    }
+
+    /// The group, once Vigil has found its processes.
+    fn resolved(&self, id: &str) -> Group {
+        self.samples(1);
+        let g = Group::load(&self.store(), id).expect("registered");
+        assert!(g.pgid > 0, "{id} was not resolved: {g:?}");
+        g
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // Only this scenario's groups: a scan also registers the tasks of
+        // the scenarios running beside this one, which it must never touch.
+        let mut pgids = self.pgids.clone();
+        pgids.extend(
+            Group::all(&self.store())
+                .iter()
+                .filter(|g| g.session == self.sid)
+                .map(|g| g.pgid),
+        );
+        for g in pgids {
+            if g > 4 {
+                let _ = vigil::sys::signal_group(g, vigil::sys::SIGKILL);
+            }
+        }
+    }
+}
+
+fn json_str(s: &str) -> String {
+    vigil::json::Value::str(s).to_json()
+}
+
+fn alive(pid: i32) -> bool {
+    vigil::sys::info(pid).is_some_and(|p| !p.zombie)
+}
+
+/// The fixture process in a group, as the process table has it now (the
+/// members recorded when the group was found may predate it).
+fn stall_pid(g: &Group) -> i32 {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let found = vigil::sys::all_pids()
+            .unwrap()
+            .into_iter()
+            .filter_map(vigil::sys::info)
+            .find(|i| i.pgid == g.pgid && (i.comm == "stall" || i.comm == "claude"));
+        if let Some(p) = found {
+            return p.pid;
+        }
+        assert!(Instant::now() < end, "no fixture process in {g:?}");
+        pause(100);
+    }
+}
+
+fn reap(mut c: Child) {
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+// Busy means silent.
+#[test]
+fn busy_output_is_silent_even_when_waited_on() {
+    let Some(mut e) = Env::new("busy") else {
+        return;
+    };
+    let c = e.task("tbusy", &fx("busy"));
+    e.main_waits_on(&["tbusy"]);
+    e.samples(5);
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(!out.contains("tbusy"), "busy group reported:\n{out}");
+    assert!(e.state_of("tbusy").starts_with("busy"));
+    reap(c);
+}
+
+// Long-running but busy (CPU, no output) is not idle.
+#[test]
+fn cpu_bound_without_output_is_busy() {
+    let Some(mut e) = Env::new("spin") else {
+        return;
+    };
+    let c = e.task("tspin", &fx("spin"));
+    e.main_waits_on(&["tspin"]);
+    e.samples(4);
+
+    assert!(e.state_of("tspin").starts_with("busy"));
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(!out.contains("tspin"), "{out}");
+    reap(c);
+}
+
+// An idle server reads idle on the network signal but is classed a server.
+#[test]
+fn idle_server_is_classed_server() {
+    let Some(mut e) = Env::new("listen") else {
+        return;
+    };
+    let c = e.task("tlisten", &fx("listen"));
+    e.samples(4);
+    let s = e.state_of("tlisten");
+    assert!(s.contains("idle") && s.contains("server"), "state {s}");
+    reap(c);
+}
+
+// The poll-loop waiter is idle (its own CPU and its own process starts are
+// polling); when its producer exits without writing the line, the wait
+// cannot arrive.
+#[test]
+fn dead_producer_means_cannot_arrive() {
+    let Some(mut e) = Env::new("ingest") else {
+        return;
+    };
+    let p = e.task("tingest", &fx("ingest"));
+    let w = e.task(
+        "twait",
+        "until grep -q 'INGEST DONE' logs/ingest.log; do sleep 2; done",
+    );
+    e.main_waits_on(&["twait"]);
+    // While the producer runs, the log has a writer: not cannot-arrive.
+    e.samples(3);
+    assert!(!e.state_of("twait").contains("cannot"));
+    let out = e.stale_until(40, |o| o.contains("cannot-arrive"));
+    assert!(out.contains("twait"), "{out}");
+    assert!(out.contains(r"\logs\ingest.log open for writing"), "{out}");
+    assert!(out.contains("it is a wait, not work"), "{out}");
+    assert!(!out.contains("active in the last sample"), "{out}");
+    reap(p);
+    reap(w);
+}
+
+// Each stall shape gets the right check-in and the right narrower hint.
+#[test]
+fn stall_shapes_get_their_hints() {
+    let Some(mut e) = Env::new("shapes") else {
+        return;
+    };
+    let t = e.task("ttest", &fx("test"));
+    let b = e.task("tbuild", &fx("build"));
+    let s = e.task("tserve", &fx("serve"));
+    e.main_waits_on(&["ttest", "tbuild", "tserve"]);
+    let out = e.stale_until(60, |o| o.matches("waited-on-and-idle").count() >= 3);
+    let block = |id: &str| -> String {
+        out.split("\nvigil: ")
+            .find(|b| b.starts_with(id) || b.starts_with(&format!("vigil: {id}")))
+            .unwrap_or_else(|| panic!("no block for {id} in\n{out}"))
+            .to_string()
+    };
+    assert!(
+        block("ttest").contains("already holds a final summary"),
+        "{out}"
+    );
+    assert!(
+        block("tbuild").contains("stopped after making progress"),
+        "{out}"
+    );
+    assert!(block("tserve").contains("never said it was ready"), "{out}");
+    reap(t);
+    reap(b);
+    reap(s);
+}
+
+// Identity: a changed start time refuses the kill.
+#[test]
+fn identity_change_refuses_kill() {
+    let Some(mut e) = Env::new("identity") else {
+        return;
+    };
+    let c = e.task("tid", &fx("quiet"));
+    let mut g = e.resolved("tid");
+    let child = stall_pid(&g);
+    assert!(g.members.iter().any(|m| m.pid == g.pgid), "leader recorded");
+    for m in &mut g.members {
+        if m.pid == g.pgid {
+            m.start_us += 1;
+        }
+    }
+    g.save(&e.store()).unwrap();
+    let (code, _, err) = e.vigil(&["kill", "tid"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("identity changed"), "{err}");
+    assert!(alive(child));
+    reap(c);
+}
+
+// Unmarked is not killed without --unowned.
+#[test]
+fn unmarked_needs_unowned() {
+    let Some(mut e) = Env::new("unmarked") else {
+        return;
+    };
+    let c = e.task("tun", &fx("quiet"));
+    let mut g = e.resolved("tun");
+    let child = stall_pid(&g);
+    g.class = "unmarked".into();
+    g.session.clear();
+    g.save(&e.store()).unwrap();
+    let (code, _, err) = e.vigil(&["kill", "tun"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("--unowned"), "{err}");
+    assert!(alive(child));
+    let (code, out, err) = e.vigil(&["kill", "tun", "--unowned"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!alive(child));
+    let text = std::fs::read_to_string(e.output_path("tun")).unwrap();
+    assert!(text.contains("not attributed to any session"), "{text}");
+    reap(c);
+}
+
+// Kill announces, ends every member (the shells too), and proves the group
+// gone.
+#[test]
+fn kill_announces_and_proves() {
+    let Some(mut e) = Env::new("kill") else {
+        return;
+    };
+    let c = e.task("tkill", &format!("{} & wait", fx("quiet")));
+    let g = e.resolved("tkill");
+    assert!(g.members.len() >= 2, "shell and fixture: {g:?}");
+    let (code, out, err) = e.vigil(&["kill", "tkill", "--reason", "test"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("killed tkill"), "{out}");
+    for m in &g.members {
+        assert!(!alive(m.pid), "pid {} survived", m.pid);
+    }
+    let text = std::fs::read_to_string(e.output_path("tkill")).unwrap();
+    assert!(
+        text.contains("[vigil] killed at") && text.contains("on user's request: test"),
+        "{text}"
+    );
+    assert_eq!(e.state_of("tkill"), "gone");
+    reap(c);
+}
+
+// Section 9: an hour after the session ended, leftovers are killed unless
+// kept; a kept group is never touched.
+#[test]
+fn session_ended_rule_spares_kept() {
+    let Some(mut e) = Env::new("ended") else {
+        return;
+    };
+    let a = e.task("told1", &fx("quiet"));
+    let b = e.task("told2", &fx("quiet"));
+    let (pa, pb) = (
+        stall_pid(&e.resolved("told1")),
+        stall_pid(&e.resolved("told2")),
+    );
+    let st = e.store();
+    let mut s = Session::load(&st, &e.sid).unwrap();
+    s.ended = vigil::store::now() - 2 * 3600;
+    s.save(&st).unwrap();
+    e.vigil(&["keep", "told2"]);
+    let (code, out, _) = e.vigil(&["watch", "--once"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("session-ended rule"), "{out}");
+    assert!(out.contains("killed told1"), "{out}");
+    assert!(!out.contains("told2"), "{out}");
+    assert!(!alive(pa));
+    assert!(alive(pb));
+    reap(a);
+    reap(b);
+}
+
+// A child detached by a returned call is registered under the group its
+// console gives it, and killed through it after its shell is gone.
+#[test]
+fn detached_children_are_registered_and_killable() {
+    let Some(mut e) = Env::new("detached") else {
+        return;
+    };
+    let cmd = &format!("{} > serve.log 2>&1 &", fx("serve"));
+    let rest = format!(
+        ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-d\",\"tool_input\":{{\"command\":{}}}",
+        json_str(cmd)
+    );
+    e.hook("pre-tool", &e.base_json("PreToolUse", &rest));
+    let mut sh = e
+        .shell(cmd)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    sh.wait().unwrap();
+    pause(500);
+    let post = format!("{rest},\"tool_response\":{{\"stdout\":\"\"}}");
+    e.hook("post-tool", &e.base_json("PostToolUse", &post));
+    let st = e.store();
+    let g = Group::all(&st)
+        .into_iter()
+        .find(|g| g.class == "detached")
+        .unwrap_or_else(|| panic!("not registered: {:?}", Group::all(&st)));
+    e.pgids.push(g.pgid);
+    let child = stall_pid(&g);
+    // The call's shell, the console's creator, is gone; what it left keeps
+    // the group's number. (A native program started by Git Bash keeps a
+    // small bash of its own as parent, a member too.)
+    assert_eq!(vigil::sys::info(child).unwrap().pgid, g.pgid);
+    assert!(vigil::sys::info(g.pgid).is_none(), "the leader is gone");
+    assert!(
+        vigil::procs::Snapshot::take().unwrap().orphaned(g.pgid),
+        "left behind"
+    );
+    let (code, out, err) = e.vigil(&["kill", &g.id]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!alive(child));
+    let log = std::fs::read_to_string(e.dir.join("serve.log")).unwrap();
+    assert!(log.contains("[vigil] killed at"), "{log}");
+}
+
+// `vigil watch` is silent while busy, and exits with the check-in when the
+// pair goes idle.
+#[test]
+fn watch_is_silent_while_busy_then_checks_in() {
+    let Some(mut e) = Env::new("watch") else {
+        return;
+    };
+    let busy = e.task("wbusy", &fx("busy"));
+    e.main_waits_on(&["wbusy"]);
+    let mut w = e
+        .cmd()
+        .args(["watch", "--session", &e.sid])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pause(5000);
+    assert!(w.try_wait().unwrap().is_none(), "watch exited while busy");
+    // A second watcher for the same session refuses at once.
+    let (code, _, _) = e.vigil(&["watch", "--session", &e.sid]);
+    assert_eq!(code, 1);
+    let idle = e.task("widle", &fx("quiet"));
+    e.main_waits_on(&["wbusy", "widle"]);
+    let end = Instant::now() + Duration::from_secs(30);
+    while w.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "watch did not check in");
+        pause(250);
+    }
+    let out = w.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("vigil check-in"), "{text}");
+    assert!(text.contains("widle"), "{text}");
+    assert!(!text.contains("vigil: wbusy"), "{text}");
+    assert!(text.contains("vigil watch --session"), "{text}");
+    reap(busy);
+    reap(idle);
+}
+
+// The scan finds a task shell by its output file when no hook registered it.
+#[test]
+fn scan_finds_unregistered_task_shells() {
+    let Some(e) = Env::new("scan") else { return };
+    let out = e.output_path("tscan");
+    let f = std::fs::File::create(&out).unwrap();
+    let mut c = e
+        .shell(&fx("quiet"))
+        .stdout(f.try_clone().unwrap())
+        .stderr(f)
+        .spawn()
+        .unwrap();
+    pause(1500);
+    let (code, text, _) = e.vigil(&["scan"]);
+    assert_eq!(code, 0);
+    assert!(text.contains("tscan (task, session sess-sca"), "{text}");
+    let g = Group::load(&e.store(), "tscan").unwrap();
+    assert_eq!(g.session, e.sid);
+    assert!(alive(stall_pid(&g)));
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+// A producer that appends with `>>` holds the file open only for an instant;
+// its waiter must not be called cannot-arrive while the file keeps changing.
+#[test]
+fn append_producer_is_not_cannot_arrive() {
+    let Some(mut e) = Env::new("append") else {
+        return;
+    };
+    let p = e.task(
+        "tprod",
+        "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16; do echo row $i >> rows.log; sleep 0.5; done; echo LOAD DONE >> rows.log",
+    );
+    let w = e.task(
+        "twaitp",
+        "until grep -q 'LOAD DONE' rows.log; do sleep 1; done",
+    );
+    e.main_waits_on(&["twaitp"]);
+    for _ in 0..7 {
+        let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+        assert!(!out.contains("cannot-arrive"), "{out}");
+        pause(1100);
+    }
+    reap(p);
+    reap(w);
+}
+
+// A process that writes only its own log file (standard output untouched)
+// is busy: the byte counter holds every write.
+#[test]
+fn own_log_writer_is_busy() {
+    let Some(mut e) = Env::new("ownlog") else {
+        return;
+    };
+    let c = e.task(
+        "tlog",
+        "exec 3>>own.log; i=0; while [ $i -lt 100000 ]; do echo tick >&3; i=$((i+1)); read -t 0.4 _ <> <(:); done",
+    );
+    e.main_waits_on(&["tlog"]);
+    e.samples(4);
+    assert!(
+        e.state_of("tlog").starts_with("busy"),
+        "{}",
+        e.state_of("tlog")
+    );
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(!out.contains("tlog"), "{out}");
+    reap(c);
+}
+
+// A group holding a process that looks like Claude Code (a decoy named
+// `claude.exe`) is never signalled, even when asked.
+#[test]
+fn a_claude_process_is_never_killed() {
+    let Some(mut e) = Env::new("decoy") else {
+        return;
+    };
+    let decoy = e.dir.parent().unwrap().join("decoybin");
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::fs::copy(stall(), decoy.join("claude.exe")).unwrap();
+    let script = format!(
+        "'{}' quiet",
+        decoy
+            .join("claude.exe")
+            .display()
+            .to_string()
+            .replace('\\', "/")
+    );
+    let c = e.task("tdecoy", &script);
+    let child = stall_pid(&e.resolved("tdecoy"));
+    let (code, _, err) = e.vigil(&["kill", "tdecoy", "--unowned"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("Claude Code"), "{err}");
+    assert!(alive(child));
+    reap(c);
+}
+
+// The watcher's rescan before a check-in stays within its session.
+#[test]
+fn watch_rescan_stays_in_its_session() {
+    let Some(mut e) = Env::new("rescan") else {
+        return;
+    };
+    let foreign_dir = e
+        .dir
+        .parent()
+        .unwrap()
+        .join(r"claude\project\other-session\tasks");
+    std::fs::create_dir_all(&foreign_dir).unwrap();
+    let f = std::fs::File::create(foreign_dir.join("tforeign.output")).unwrap();
+    let mut foreign = e
+        .shell(&fx("quiet"))
+        .stdout(f.try_clone().unwrap())
+        .stderr(f)
+        .spawn()
+        .unwrap();
+    let c = e.task("tmine", &fx("quiet"));
+    e.main_waits_on(&["tmine"]);
+    e.samples(3);
+    let (_, out, _) = e.vigil(&["watch", "--session", &e.sid.clone(), "--once"]);
+    assert!(out.contains("tmine"), "{out}");
+    assert!(
+        Group::load(&e.store(), "tforeign").is_none(),
+        "another session's task was registered"
+    );
+    // End the other session's shell and what it started.
+    if let Some(p) = vigil::sys::info(foreign.id() as i32) {
+        e.pgids.push(p.pgid);
+    }
+    let _ = foreign.kill();
+    let _ = foreign.wait();
+    reap(c);
+}
+
+// A check-in the watcher delivered does not come again through the hook.
+#[test]
+fn a_check_in_is_delivered_once_across_channels() {
+    let Some(mut e) = Env::new("once") else {
+        return;
+    };
+    let c = e.task("tonce", &fx("quiet"));
+    e.main_waits_on(&["tonce"]);
+    e.vigil(&["expect", "tonce", "1"]);
+    e.samples(3);
+    let (_, out, _) = e.vigil(&["watch", "--session", &e.sid.clone(), "--once"]);
+    assert!(out.contains("past the 1s you expected"), "{out}");
+    e.store()
+        .remove("throttle", &format!("hookcheck-{}", e.sid));
+    let prompt = ",\"prompt\":\"<task-notification><task-id>bwatch</task-id><status>completed</status></task-notification>\"";
+    let ctx = e.hook("prompt-submit", &e.base_json("UserPromptSubmit", prompt));
+    assert!(!ctx.contains("tonce"), "delivered twice: {ctx}");
+    reap(c);
+}
+
+// A background command that `cd`s elsewhere and detaches: its task shell
+// returns at once, the child outlives it in another folder and never touches
+// the task file. A later hook call finds it.
+#[test]
+fn a_background_detach_into_another_folder_is_found() {
+    let Some(e) = Env::new("bgdetach") else {
+        return;
+    };
+    let there = e.dir.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&there).unwrap();
+    let cmd = format!(
+        "cd '{}' && nohup {} >/dev/null 2>&1 &",
+        there.display().to_string().replace('\\', "/"),
+        fx("serve")
+    );
+    let input = format!(
+        ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-bg\",\"tool_input\":{{\"command\":{},\"description\":\"detached server\",\"run_in_background\":true}}",
+        json_str(&cmd)
+    );
+    e.hook("pre-tool", &e.base_json("PreToolUse", &input));
+    let out = e.output_path("tbg");
+    let f = std::fs::File::create(&out).unwrap();
+    let mut sh = e
+        .shell(&cmd)
+        .stdout(f.try_clone().unwrap())
+        .stderr(f)
+        .spawn()
+        .unwrap();
+    let post = format!(
+        "{input},\"tool_response\":{{\"backgroundTaskId\":\"tbg\",\"backgroundOutputPath\":{}}}",
+        json_str(&out.display().to_string())
+    );
+    e.hook("post-tool", &e.base_json("PostToolUse", &post));
+    sh.wait().unwrap();
+    pause(2200);
+    let read = ",\"tool_name\":\"Read\",\"tool_use_id\":\"tu-r\",\"tool_input\":{\"file_path\":\"/x\"},\"tool_response\":{}";
+    e.hook("post-tool", &e.base_json("PostToolUse", read));
+    let st = e.store();
+    let g = Group::all(&st)
+        .into_iter()
+        .find(|g| g.class == "detached")
+        .unwrap_or_else(|| panic!("not registered: {:?}", Group::all(&st)));
+    assert_eq!(g.purpose, "detached server");
+    let child = stall_pid(&g);
+    let (code, out, err) = e.vigil(&["kill", &g.id]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!alive(child));
+}
+
+// Work inside a wait (`spin & wait`) is busy: a wait's CPU is discounted
+// only at polling levels.
+#[test]
+fn work_inside_a_wait_is_busy() {
+    let Some(mut e) = Env::new("waitwork") else {
+        return;
+    };
+    let c = e.task("twspin", &format!("{} & wait", fx("spin")));
+    e.main_waits_on(&["twspin"]);
+    e.samples(4);
+    assert_eq!(e.state_of("twspin"), "busy");
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(!out.contains("twspin"), "{out}");
+    reap(c);
+}
+
+// A PowerShell call is registered like a Bash one: Claude Code starts it
+// through `cmd /c "... > task file"`, which makes the console and leads.
+#[test]
+fn a_powershell_task_is_watched_and_killed() {
+    let Some(e) = Env::new("pwsh") else { return };
+    let out = e.output_path("tps");
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let mut c = Command::new(format!(r"{root}\System32\cmd.exe"))
+        .args(["/d", "/s", "/c"])
+        .raw_arg(format!(
+            "\"\"{}\" quiet > \"{}\" 2>&1\"",
+            stall().display(),
+            out.display()
+        ))
+        .current_dir(&e.dir)
+        .stdin(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap();
+    let rest = format!(
+        ",\"tool_name\":\"PowerShell\",\"tool_use_id\":\"tu-ps\",\"tool_input\":{{\"command\":\"npm run dev\",\"description\":\"dev server\",\"run_in_background\":true}},\"tool_response\":{{\"backgroundTaskId\":\"tps\",\"backgroundOutputPath\":{}}}",
+        json_str(&out.display().to_string())
+    );
+    e.hook("post-tool", &e.base_json("PostToolUse", &rest));
+    e.main_waits_on(&["tps"]);
+    let g = e.resolved("tps");
+    assert_eq!(g.pgid, c.id() as i32, "cmd leads");
+    let child = stall_pid(&g);
+    let text = e.stale_until(30, |o| o.contains("waited-on-and-idle"));
+    assert!(
+        text.contains("tps") && text.contains("holding on"),
+        "{text}"
+    );
+    let (code, out, err) = e.vigil(&["kill", "tps"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!alive(child) && !alive(g.pgid));
+    let _ = c.wait();
+}
+
+// A task nobody waits on that goes idle is brought up after ten idle
+// samples, not left for a person to find (8 Dec).
+#[test]
+fn an_idle_task_nobody_waits_on_is_reported() {
+    let Some(mut e) = Env::new("leftover") else {
+        return;
+    };
+    let c = e.task("tleft", &fx("quiet"));
+    e.samples(3);
+    let (_, early, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(!early.contains("leftover-review"), "{early}");
+    let out = e.stale_until(40, |o| o.contains("leftover-review"));
+    assert!(out.contains("nobody is waiting on it"), "{out}");
+    assert!(out.contains("% (under the 1 % floor), no I/O, "), "{out}");
+    reap(c);
+}
+
+// A hopeless wait is held back while another task is busy, then reported
+// with that said: a long busy task must not hide it for good (8 Dec).
+#[test]
+fn a_busy_task_delays_cannot_arrive_but_does_not_hide_it() {
+    let Some(mut e) = Env::new("hold") else {
+        return;
+    };
+    std::fs::write(e.dir.join("never.log"), "nothing yet\n").unwrap();
+    let b = e.task("tbusy", &fx("spin"));
+    let w = e.task(
+        "twait",
+        "until grep -q 'ALL DONE' never.log; do sleep 2; done",
+    );
+    e.main_waits_on(&["twait"]);
+    e.samples(4);
+    assert!(!e.state_of("twait").contains("cannot"));
+    let out = e.stale_until(60, |o| o.contains("cannot-arrive"));
+    assert!(out.contains("may still be its producer"), "{out}");
+    reap(b);
+    reap(w);
+}
+
+// The Stop hook holds the main agent back, once each: first to ask for a
+// watcher (a task runs and nothing would say when it goes idle), then with
+// the check-in once the task is idle. After that the agent may stop.
+#[test]
+fn stopping_beside_a_running_task_is_held_back_once_each() {
+    let Some(mut e) = Env::new("stopblock") else {
+        return;
+    };
+    let c = e.task("tstop", &fx("quiet"));
+    let rest = ",\"background_tasks\":[{\"id\":\"tstop\",\"status\":\"running\"}]";
+    let first = e.hook("stop", &e.base_json("Stop", rest));
+    assert!(first.contains("\"decision\":\"block\""), "{first}");
+    assert!(first.contains("no Vigil watcher"), "{first}");
+    assert!(first.contains("vigil watch --session"), "{first}");
+    e.stale_until(40, |o| o.contains("waited-on-and-idle"));
+    let second = e.hook("stop", &e.base_json("Stop", rest));
+    assert!(second.contains("\"decision\":\"block\""), "{second}");
+    assert!(second.contains("waited-on-and-idle"), "{second}");
+    let third = e.hook("stop", &e.base_json("Stop", rest));
+    assert_eq!(third.trim(), "{}", "each said once");
+    reap(c);
+}
+
+// With no watcher, samples come only with hook calls. A single sample
+// taken two periods after the task went quiet is proof enough: stopping
+// then is held back (seen live, 8 Dec: 76 s idle, one sample, not held).
+#[test]
+fn one_late_sample_is_enough_to_hold_a_stop() {
+    let Some(mut e) = Env::new("latesample") else {
+        return;
+    };
+    let c = e.task("tlate", &fx("quiet"));
+    // One sample once the fixture is up (its start is activity), then none
+    // until the stop.
+    e.samples(1);
+    pause(4000);
+    let rest = ",\"background_tasks\":[{\"id\":\"tlate\",\"status\":\"running\"}]";
+    let out = e.hook("stop", &e.base_json("Stop", rest));
+    assert!(out.contains("\"decision\":\"block\""), "{out}");
+    reap(c);
+}
+
+// A process that only trickles bytes (a quiet ping moves about 47 a
+// second through a device) is not working: it reads idle and is reported
+// like any other leftover (8 Dec: it read busy for good).
+#[test]
+fn a_trickle_of_bytes_is_not_work() {
+    let Some(mut e) = Env::new("trickle") else {
+        return;
+    };
+    let c = e.task("tping", "ping -n 120 127.0.0.1 > /dev/null");
+    e.samples(3);
+    let out = e.stale_until(40, |o| o.contains("leftover-review"));
+    assert!(out.contains("tping"), "{out}");
+    reap(c);
+}
+
+// A command that does not read as detaching can still leave a process
+// behind (a program that spawns a detached child of its own).
+// After every returned call, an orphan started since the call began that
+// carries this session's id is registered (8 Dec: two such were missed).
+#[test]
+fn a_leftover_of_a_plain_looking_call_is_registered() {
+    let Some(mut e) = Env::new("plainleft") else {
+        return;
+    };
+    let cmd = &fx("leave");
+    let rest = format!(
+        ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-p\",\"tool_input\":{{\"command\":{},\"description\":\"plain call\"}}",
+        json_str(cmd)
+    );
+    e.hook("pre-tool", &e.base_json("PreToolUse", &rest));
+    let mut sh = e
+        .shell(cmd)
+        .env("CLAUDE_CODE_SESSION_ID", &e.sid)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    sh.wait().unwrap();
+    pause(500);
+    let post = format!("{rest},\"tool_response\":{{\"stdout\":\"\"}}");
+    e.hook("post-tool", &e.base_json("PostToolUse", &post));
+    let st = e.store();
+    let g = Group::all(&st)
+        .into_iter()
+        .find(|g| g.class == "detached")
+        .unwrap_or_else(|| panic!("not registered: {:?}", Group::all(&st)));
+    e.pgids.push(g.pgid);
+    assert_eq!(g.purpose, "plain call");
+    assert_eq!(g.session, e.sid);
+    let (code, out, err) = e.vigil(&["kill", &g.id]);
+    assert_eq!(code, 0, "{out}{err}");
+}

@@ -69,21 +69,31 @@ impl Snapshot {
 }
 
 /// A Claude Code process: its executable lives under `.../claude/versions/`
-/// or it runs as `claude`.
+/// or it runs as `claude` (`claude.exe` on Windows, where the program name
+/// is kept without `.exe`).
 pub fn is_claude(p: &ProcInfo) -> bool {
-    if p.comm == "claude" {
+    if p.comm == "claude" || (cfg!(windows) && p.comm.eq_ignore_ascii_case("claude")) {
         return true;
     }
     match sys::argv(p.pid) {
         Some(a) => a.first().is_some_and(|a0| {
-            a0 == "claude" || a0.ends_with("/claude") || a0.contains("/claude/versions/")
+            let a0 = if cfg!(windows) {
+                a0.replace('\\', "/").to_ascii_lowercase()
+            } else {
+                a0.clone()
+            };
+            a0 == "claude"
+                || a0.ends_with("/claude")
+                || a0.contains("/claude/versions/")
+                || (cfg!(windows) && a0.ends_with("/claude.exe"))
         }),
         None => false,
     }
 }
 
 /// The parts of a Claude Code task output path:
-/// `<tmp>/claude-<uid>/<project-slug>/<session>/tasks/<task>.output`.
+/// `<tmp>/claude-<uid>/<project-slug>/<session>/tasks/<task>.output`
+/// (on Windows `<tmp>\claude\<project-id>\<session>\tasks\<task>.output`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskPath {
     pub project_slug: String,
@@ -92,6 +102,13 @@ pub struct TaskPath {
 }
 
 pub fn task_path(path: &str) -> Option<TaskPath> {
+    let unix;
+    let path = if cfg!(windows) {
+        unix = path.replace('\\', "/");
+        unix.as_str()
+    } else {
+        path
+    };
     let rest = path.strip_suffix(".output")?;
     let mut parts: Vec<&str> = rest.rsplitn(4, '/').collect();
     if parts.len() < 4 {
@@ -105,7 +122,8 @@ pub fn task_path(path: &str) -> Option<TaskPath> {
     }
     let slug = prefix.rsplit('/').next().unwrap_or("");
     let above = prefix.rsplit('/').nth(1).unwrap_or("");
-    if !above.starts_with("claude-") {
+    let windows_form = cfg!(windows) && above.eq_ignore_ascii_case("claude");
+    if !above.starts_with("claude-") && !windows_form {
         return None;
     }
     Some(TaskPath {
@@ -146,7 +164,7 @@ pub fn written(fds: &[Fd]) -> Vec<(String, u64)> {
         } = f
         {
             if *write
-                && path.starts_with('/')
+                && crate::paths::is_abs(path)
                 && !path.starts_with("/dev/")
                 && !v.iter().any(|(p, _)| p == path)
             {
@@ -158,18 +176,59 @@ pub fn written(fds: &[Fd]) -> Vec<(String, u64)> {
 }
 
 /// Processes of this user that hold `path` open, and whether for writing.
+#[cfg(not(windows))]
 pub fn holders(snap: &Snapshot, path: &str) -> Vec<(i32, bool)> {
     holders_where(snap, |fp| fp == path)
+}
+
+/// Processes that hold `path` open, and whether for writing. Windows keeps
+/// the list per file, so no process's handles are walked to find them.
+#[cfg(windows)]
+pub fn holders(_snap: &Snapshot, path: &str) -> Vec<(i32, bool)> {
+    sys::file_holders(path)
+}
+
+/// Files looked at under a folder for their holders (Windows).
+#[cfg(windows)]
+const HOLDER_FILES: usize = 2000;
+
+/// Processes that hold a file under the folder `dir` open, and whether for
+/// writing: each file is asked for its holders, up to `HOLDER_FILES` files.
+#[cfg(windows)]
+pub fn holders_under(_snap: &Snapshot, dir: &str) -> Vec<(i32, bool)> {
+    let mut v = Vec::new();
+    let mut todo = vec![std::path::PathBuf::from(dir)];
+    let mut seen = 0usize;
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let Ok(t) = e.file_type() else { continue };
+            if t.is_dir() {
+                todo.push(e.path());
+            } else if t.is_file() {
+                seen += 1;
+                if seen > HOLDER_FILES {
+                    return v;
+                }
+                v.extend(sys::file_holders(&e.path().to_string_lossy()));
+            }
+        }
+    }
+    v
 }
 
 /// Processes of this user that hold a file under the folder `dir` open, and
 /// whether for writing (a `grep -r` wait reads a folder; its writers open
 /// the files inside it).
+#[cfg(not(windows))]
 pub fn holders_under(snap: &Snapshot, dir: &str) -> Vec<(i32, bool)> {
     let prefix = format!("{}/", dir.trim_end_matches('/'));
     holders_where(snap, |fp| fp.starts_with(&prefix))
 }
 
+#[cfg(not(windows))]
 fn holders_where(snap: &Snapshot, want: impl Fn(&str) -> bool) -> Vec<(i32, bool)> {
     let mut v = Vec::new();
     for p in snap.mine() {
@@ -207,5 +266,16 @@ mod tests {
         assert_eq!(task_path("/tmp/x/tasks/a.output"), None);
         assert_eq!(task_path("/tmp/claude-501/p/s/other/a.output"), None);
         assert_eq!(task_path("/tmp/claude-501/p/s/tasks/a.log"), None);
+        if cfg!(windows) {
+            let p = r"C:\Users\me\AppData\Local\Temp\claude\19ae47528355d7ea\4ddf5681-e80f\tasks\bjyc7bwmg.output";
+            assert_eq!(
+                task_path(p),
+                Some(TaskPath {
+                    project_slug: "19ae47528355d7ea".into(),
+                    session: "4ddf5681-e80f".into(),
+                    task: "bjyc7bwmg".into()
+                })
+            );
+        }
     }
 }

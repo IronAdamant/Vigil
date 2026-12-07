@@ -19,12 +19,29 @@ pub const PAIR_IDLE_SAMPLES: u64 = 2;
 /// watched group exits (at most every `min_window`), so counting samples
 /// alone made "a minute" about 15 s when many short tasks finished together
 /// (adversarial run 2, 6 Dec).
+///
+/// One idle sample is enough when it measured the whole time: the counters
+/// are compared with the last sample's, so a sample taken that long after
+/// the last activity saw nothing happen in between. Without it a session
+/// with no watcher, where samples come only with hook calls, stopped beside
+/// a task idle for 76 s and was not held back (8 Dec).
 pub fn idle_enough(a: &Activity, now: u64) -> bool {
-    a.idle_samples >= PAIR_IDLE_SAMPLES
-        && a.idle_for(now) >= PAIR_IDLE_SAMPLES * activity::sample_secs()
+    let need = PAIR_IDLE_SAMPLES * activity::sample_secs();
+    a.idle_for(now) >= need
+        && (a.idle_samples >= PAIR_IDLE_SAMPLES
+            || (a.idle_samples >= 1 && a.sampled_at.saturating_sub(a.last_active) >= need))
 }
-/// Owned groups nobody waits on are reviewed after this long idle (maintainer's decision, 6 Dec).
+/// Owned groups nobody waits on are brought up again after this long idle
+/// (maintainer's decision, 6 Dec).
 pub const LEFTOVER_REVIEW_SECS: u64 = 45 * 60;
+/// Idle samples before an owned group nobody waits on is first brought to
+/// the main agent: five minutes at the 30 s period (maintainer's decision,
+/// 8 Dec: 45 minutes left stale shells for a person to find and close).
+pub const LEFTOVER_FIRST_SAMPLES: u64 = 10;
+/// A wait that looks hopeless is held back this many samples while another
+/// group of its session is busy and may be its producer, then reported with
+/// that said (8 Dec: one long busy task hid a dead wait for good).
+pub const CANNOT_HOLD_SAMPLES: u64 = 10;
 /// Groups of an ended session are killed this long after it ended (section 9).
 pub const SESSION_ENDED_KILL_SECS: u64 = 60 * 60;
 
@@ -155,7 +172,7 @@ pub fn waiters_of(st: &Store, g: &Group) -> Vec<String> {
     out
 }
 
-fn told(st: &Store, key: &str) -> bool {
+pub fn told(st: &Store, key: &str) -> bool {
     st.read("told", &crate::model::argv_hash(&[key.to_string()]))
         .is_some()
 }
@@ -219,10 +236,18 @@ pub fn others_busy(st: &Store, g: &Group) -> bool {
 /// for two sample periods, and no other group of its session is busy
 /// (adversarial run, 6 Dec: an append-only producer was taken for dead).
 pub fn cannot_arrive_for(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Option<String> {
-    if others_busy(st, g) {
+    let busy = others_busy(st, g);
+    if busy
+        && Activity::load(st, &g.id).idle_for(now) < CANNOT_HOLD_SAMPLES * activity::sample_secs()
+    {
         return None;
     }
-    cannot_arrive(&g.command, &g.project, snap, g.registered, now)
+    let why = cannot_arrive(&g.command, &g.project, snap, g.registered, now)?;
+    Some(if busy {
+        format!("{why}; another task of this session is busy and may still be its producer: check that one first")
+    } else {
+        why
+    })
 }
 
 /// Why a file wait cannot complete, if it cannot. `since` is when the
@@ -246,15 +271,15 @@ pub fn cannot_arrive(
     // own folder).
     let base = shell::folder_after_cds(cmd, cwd);
     for f in &fw.files {
-        let p = if Path::new(f).is_absolute() {
-            Path::new(f).to_path_buf()
-        } else if base.starts_with('/') {
-            Path::new(&base).join(f)
+        let p = if crate::paths::is_abs(f) {
+            Path::new(&crate::paths::native(f)).to_path_buf()
+        } else if crate::paths::is_abs(&base) {
+            Path::new(&crate::paths::join(&base, f)).to_path_buf()
         } else {
             return None; // where it runs is not known
         };
-        let full = std::fs::canonicalize(&p).unwrap_or(p.clone());
-        let full_s = full.to_string_lossy().into_owned();
+        let full_s = crate::paths::real(&p.to_string_lossy());
+        let full = Path::new(&full_s).to_path_buf();
         if fw.pattern.is_empty() {
             // A file-exists wait: only "cannot" if nothing could create it,
             // which a scan cannot prove. Not judged.
@@ -515,8 +540,15 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         if server && alive {
             continue; // a server is quiet on purpose while its session lives
         }
+        if d.expect_secs > 0 && running < d.expect_secs {
+            continue; // inside the time its owner gave it
+        }
         let idle = a.idle_for(now);
-        if g.owned() && idle >= LEFTOVER_REVIEW_SECS {
+        if g.owned()
+            && idle_enough(&a, now)
+            && idle >= LEFTOVER_FIRST_SAMPLES * activity::sample_secs()
+        {
+            // Told once when first due, then again every review period.
             let round = idle / LEFTOVER_REVIEW_SECS;
             let key = format!("leftover@{}@{}@{}", g.id, a.last_active, round);
             if scope.include_told || !told(st, &key) {
@@ -583,6 +615,8 @@ pub fn sample_all(st: &Store, now: u64) -> std::io::Result<Snapshot> {
                 unresolved(st, &g, now);
                 continue;
             }
+        } else if Activity::load(st, &g.id).gone_at == 0 && activity::resolve_again(&mut g, &snap) {
+            let _ = g.save(st);
         }
         activity::sample(st, &g, &snap, now);
     }

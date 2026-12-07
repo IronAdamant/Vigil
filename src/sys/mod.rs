@@ -10,9 +10,14 @@ mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(windows, target_pointer_width = "64"))]
+mod windows;
+#[cfg(all(windows, target_pointer_width = "64"))]
+pub use windows::*;
+
+#[cfg(not(any(target_os = "macos", all(windows, target_pointer_width = "64"))))]
 mod unsupported;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", all(windows, target_pointer_width = "64"))))]
 pub use unsupported::*;
 
 /// One process, as listed by the OS.

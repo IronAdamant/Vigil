@@ -26,7 +26,11 @@ section 17 with the date and the reason.
   empty; `tests/zero_deps.rs` checks it. Do not add a crate.
 - Unsafe code and OS calls live only in `src/sys/`.
 - State lives outside any repository (`$VIGIL_STATE_DIR`,
-  `$XDG_STATE_HOME/vigil`, `~/.local/state/vigil`).
+  `$XDG_STATE_HOME/vigil`, `~/.local/state/vigil`; on Windows
+  `%LOCALAPPDATA%\vigil`).
+- Paths are compared and joined through `src/paths.rs`, never with `/`
+  written into a test: on Windows the OS reports `C:\x` and Git Bash
+  commands say `/c/x`.
 - Unknown arguments are errors. New MCP tools go in the `tools::TOOLS` table.
 - No TODO or FIXME markers in `src/`.
 - Docs use Australian spelling and plain ASCII: no em-dashes.
@@ -43,7 +47,11 @@ cargo build --release
 ## Layout
 
 - `src/sys/` the OS layer: `macos.rs` (libproc, `KERN_PROCARGS2`, kqueue
-  `NOTE_EXIT`, `killpg`), `unsupported.rs` for other platforms.
+  `NOTE_EXIT`, `killpg`), `windows.rs` (the system process table, the
+  process environment block, TCP owner tables, process handles,
+  `TerminateProcess`; the group is the console, see its header),
+  `unsupported.rs` for other platforms.
+- `src/paths.rs` paths as agents write them and as the OS reports them.
 - `src/procs.rs` one process-table snapshot; Claude task output paths.
 - `src/model.rs` the records (group, decision, activity, waiter, session);
   `src/store.rs` the state folder.
@@ -60,3 +68,5 @@ cargo build --release
   (copied from Sigillum), `src/ready.rs`.
 - `tests/scenarios.rs` the SPEC.md section 15 scenarios against
   `tests/fixtures/*.c`; `tests/sys_macos.rs` the OS layer.
+  `tests/scenarios_windows.rs` and `tests/sys_windows.rs` are their Windows
+  forms, against `tests/fixtures/stall.rs` (the `stall` example).

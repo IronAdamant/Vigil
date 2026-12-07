@@ -24,3 +24,10 @@ path = "src/main.rs"
 [[bin]]
 name = "vigil-mcp"
 path = "src/bin/vigil_mcp.rs"
+
+# The stall shapes the Windows scenarios run against (the macOS ones compile
+# tests/fixtures/*.c with cc). An example, so `cargo test` builds it with the
+# same toolchain and linker settings as Vigil, and `cargo install` leaves it.
+[[example]]
+name = "stall"
+path = "tests/fixtures/stall.rs"

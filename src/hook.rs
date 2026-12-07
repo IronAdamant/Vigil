@@ -79,7 +79,48 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
                 return None; // Claude Code's own helper agents
             }
             stopped(st, &v, &sid, &agent, &agent_type, now);
-            None
+            if event != "stop" {
+                return None;
+            }
+            // The main agent is about to stop: what is due a decision is
+            // said now, once, instead of waiting for someone to look.
+            let block = |reason: String| {
+                Value::obj(vec![
+                    ("decision", Value::str("block")),
+                    ("reason", Value::str(reason)),
+                ])
+                .to_json()
+            };
+            if let Some(t) = hook_checkin(st, &sid, now, true) {
+                return Some(block(format!(
+                    "Before you stop, decide these (kill what is stuck or no longer needed; `vigil expect` or `vigil keep` what should go on):\n\n{t}"
+                )));
+            }
+            // Nothing is due yet, but once the agent has stopped no hook
+            // runs: only a watcher can say that a task went idle (8 Dec: a
+            // shell sat idle for 12 minutes until the user wrote). Asked
+            // once for each set of running tasks.
+            let mut left: Vec<String> = Waiter::load(st, &sid, "main")
+                .waiting_on
+                .into_iter()
+                .filter(|id| {
+                    Group::load(st, id).is_some_and(|g| g.kind == "shell")
+                        && !crate::model::Decision::load(st, id).kept(now)
+                })
+                .collect();
+            left.sort();
+            if left.is_empty() || watch_running(st, &sid) {
+                return None;
+            }
+            let key = format!("nowatch@{sid}@{}", left.join(","));
+            if detect::told(st, &key) {
+                return None;
+            }
+            detect::mark_told(st, &key, now);
+            Some(block(format!(
+                "You are stopping with background work still running ({}) and no Vigil watcher: once you stop, nothing tells you if it goes idle or gets stuck. Kill what is no longer needed (`vigil kill <id>`), or run `vigil watch --session {sid}` with run_in_background and then stop: it stays silent while they are busy and finishes with a check-in when one needs your decision.",
+                left.join(", ")
+            )))
         }
         "prompt-submit" => {
             let prompt = s(&v, "prompt");
@@ -94,7 +135,7 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
                 }
             }
             active(st, &sid, "main");
-            hook_checkin(st, &sid, now).map(|t| context("UserPromptSubmit", &t))
+            hook_checkin(st, &sid, now, false).map(|t| context("UserPromptSubmit", &t))
         }
         _ => None,
     }
@@ -182,7 +223,40 @@ fn session_start(st: &Store, sid: &str, cwd: &str, now: u64) -> Option<String> {
         s.claude_start_us = c.start_us;
     }
     let _ = s.save(st);
+    // Call records whose call never returned (it was cut off).
+    for name in st.list("calls") {
+        let at = st.read("calls", &name).map(|c| u(&c, "at")).unwrap_or(0);
+        if now.saturating_sub(at) > PENDING_SECS {
+            st.remove("calls", &name);
+        }
+    }
     let mut text = WATCH_LINE.replace("{sid}", sid);
+    // What this session itself still has running, and when this was said:
+    // a resumed session needs to know, and Claude Code was seen to leave
+    // out a start line identical to one already in the conversation (8
+    // Dec: the line was shown on the first start and on no later resume).
+    let mine: Vec<String> = Group::all(st)
+        .into_iter()
+        .filter(|g| g.session == sid && g.kind == "shell")
+        .filter(|g| {
+            let a = crate::model::Activity::load(st, &g.id);
+            a.gone_at == 0 && g.finished.is_empty()
+        })
+        .map(|g| format!("{} \"{}\"", g.id, g.purpose))
+        .collect();
+    text.push_str(&format!(
+        "\n\nAs of {}: {}",
+        crate::kill::utc(now),
+        if mine.is_empty() {
+            "nothing of this session is being watched.".to_string()
+        } else {
+            format!(
+                "this session still has {} running (`vigil list` shows their state): {}.",
+                mine.len(),
+                mine.join(", ")
+            )
+        }
+    ));
     // Leftovers of ended sessions in this project, from their last samples.
     let mut left = Vec::new();
     for g in Group::all(st) {
@@ -220,12 +294,40 @@ fn session_start(st: &Store, sid: &str, cwd: &str, now: u64) -> Option<String> {
     Some(context("SessionStart", &text))
 }
 
+/// The tools that run a shell command: `Bash` everywhere, and `PowerShell`
+/// where Claude Code offers it (Windows).
+fn shell_tool(tool: &str) -> bool {
+    tool == "Bash" || tool == "PowerShell"
+}
+
+/// The command leaves a child running that it does not wait for. PowerShell
+/// is not read as a shell language: there only `Start-Process` counts.
+fn detaches(tool: &str, cmd: &str) -> bool {
+    if tool == "PowerShell" {
+        let c = cmd.to_ascii_lowercase();
+        c.contains("start-process") && !c.contains("-wait")
+    } else {
+        shell::detaches(cmd)
+    }
+}
+
+/// The pre-tool hook's pid, when pids are handed out in order (Unix). On
+/// Windows they are not, so calls are told apart by time alone.
+fn pid_mark() -> u64 {
+    if cfg!(windows) {
+        0
+    } else {
+        std::process::id() as u64
+    }
+}
+
 fn pending_name(sid: &str, tool_use_id: &str) -> String {
     format!("{sid}-{tool_use_id}")
 }
 
 fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now: u64) {
-    if s(v, "tool_name") != "Bash" {
+    let tool = s(v, "tool_name");
+    if !shell_tool(&tool) {
         return;
     }
     let input = v.get("tool_input").cloned().unwrap_or(Value::Null);
@@ -235,7 +337,16 @@ fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now
         .get("run_in_background")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if shell::detaches(&cmd) && store::safe_name(&pending_name(sid, &tid)) {
+    if !background && !detaches(&tool, &cmd) && store::safe_name(&pending_name(sid, &tid)) {
+        // When the call began, for the sweep after it returns. Kept apart
+        // from the pending records, whose times bound each other's windows.
+        let _ = st.write(
+            "calls",
+            &pending_name(sid, &tid),
+            &Value::obj(vec![("at", Value::uint(now))]),
+        );
+    }
+    if detaches(&tool, &cmd) && store::safe_name(&pending_name(sid, &tid)) {
         let _ = st.write(
             "pending",
             &pending_name(sid, &tid),
@@ -243,7 +354,7 @@ fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now
                 ("at", Value::uint(now)),
                 // Pids are handed out in order: the call's shell, and so its
                 // process group, comes after this hook's pid.
-                ("mark", Value::uint(std::process::id() as u64)),
+                ("mark", Value::uint(pid_mark())),
                 ("session", Value::str(sid)),
                 ("agent", Value::str(agent)),
                 ("agent_type", Value::str(agent_type)),
@@ -254,7 +365,7 @@ fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now
             ]),
         );
     }
-    if !background && shell::is_wait_at(&cmd, &s(v, "cwd")) {
+    if !background && tool == "Bash" && shell::is_wait_at(&cmd, &s(v, "cwd")) {
         let mut w = Waiter::load(st, sid, agent);
         w.agent_type = agent_type.to_string();
         w.in_wait_id = tid;
@@ -278,7 +389,7 @@ fn post_tool(
     let resp = v.get("tool_response").cloned().unwrap_or(Value::Null);
     let tid = s(v, "tool_use_id");
     let mut registered = false;
-    if tool == "Bash" {
+    if shell_tool(&tool) {
         let mut w = Waiter::load(st, sid, agent);
         if !w.in_wait_id.is_empty() && w.in_wait_id == tid {
             w.in_wait_id.clear();
@@ -314,7 +425,7 @@ fn post_tool(
                 let _ = g.save(st);
                 registered = true;
             }
-        } else if shell::detaches(&cmd) {
+        } else if detaches(&tool, &cmd) {
             let own = pending_name(sid, &tid);
             let records = pending_records(st, sid);
             let window = match records.iter().find(|(n, _)| *n == own) {
@@ -324,6 +435,7 @@ fn post_tool(
                     until: u64::MAX,
                     mark: 0,
                     next_mark: 0,
+                    proof_only: false,
                 },
             };
             st.remove("pending", &own);
@@ -339,6 +451,38 @@ fn post_tool(
                 window,
                 now,
             ) > 0;
+        } else {
+            // A command that does not read as detaching can still leave a
+            // process behind (8 Dec: `node -e "spawn(..., {detached: true})"`
+            // and `cmd /c "start /b ..."` left a ping each that no hook
+            // registered). After every returned call: an orphan started
+            // since the call began that carries this session's id and is in
+            // no group is this session's leftover. Only since the call
+            // began: Claude Code's own helpers (MCP servers) carry the id
+            // too, and start with the session.
+            let own = pending_name(sid, &tid);
+            let began = st.read("calls", &own).map(|c| u(&c, "at")).unwrap_or(0);
+            st.remove("calls", &own);
+            if began > 0 {
+                ensure_session(st, sid, cwd, now);
+                registered = register_detached(
+                    st,
+                    sid,
+                    agent,
+                    agent_type,
+                    cwd,
+                    &cmd,
+                    &s(&input, "description"),
+                    Window {
+                        pre: began,
+                        until: u64::MAX,
+                        mark: 0,
+                        next_mark: 0,
+                        proof_only: true,
+                    },
+                    now,
+                ) > 0;
+            }
         }
     } else if tool == "Monitor" {
         let task = s(&resp, "taskId");
@@ -383,7 +527,7 @@ fn post_tool(
             }
         }
     }
-    if let Some(t) = hook_checkin(st, sid, now) {
+    if let Some(t) = hook_checkin(st, sid, now, false) {
         lines.push(t);
     }
     (!lines.is_empty()).then(|| context("PostToolUse", &lines.join("\n\n")))
@@ -399,6 +543,10 @@ pub struct Window {
     pub until: u64,
     pub mark: u64,
     pub next_mark: u64,
+    /// Only what carries this session's id is taken: the call's command
+    /// does not look as if it leaves anything behind, so the folder alone
+    /// proves nothing.
+    pub proof_only: bool,
 }
 
 impl Window {
@@ -439,6 +587,7 @@ impl Window {
             until,
             mark,
             next_mark,
+            proof_only: false,
         }
     }
 
@@ -489,6 +638,9 @@ pub fn register_detached(
     let since_us = window.pre.saturating_sub(1) * 1_000_000;
     let until_us = window.until.saturating_mul(1_000_000);
     let real = |p: &std::path::Path| {
+        if cfg!(windows) {
+            return crate::paths::real(&p.to_string_lossy());
+        }
         std::fs::canonicalize(p)
             .map(|c| c.to_string_lossy().into_owned())
             .unwrap_or_else(|_| p.to_string_lossy().into_owned())
@@ -497,9 +649,19 @@ pub fn register_detached(
     let mut folders = vec![cwd.to_string(), real(std::path::Path::new(cwd))];
     for d in shell::cd_dirs(cmd) {
         let p = if let Some(rest) = d.strip_prefix("~/") {
-            std::env::var_os("HOME")
-                .map(|h| std::path::PathBuf::from(h).join(rest))
-                .unwrap_or_default()
+            let h = crate::paths::home();
+            if h.is_empty() {
+                std::path::PathBuf::new()
+            } else {
+                std::path::PathBuf::from(h).join(rest)
+            }
+        } else if cfg!(windows) {
+            // Git Bash writes `/c/x` for `C:\x`.
+            std::path::PathBuf::from(if crate::paths::is_abs(&d) {
+                crate::paths::native(&d)
+            } else {
+                crate::paths::join(cwd, &d)
+            })
         } else {
             std::path::Path::new(cwd).join(&d)
         };
@@ -508,11 +670,20 @@ pub fn register_detached(
         }
     }
     folders.retain(|f| !f.is_empty());
+    let task_marker = format!("/{sid}/tasks/");
+    // The sweep after a plain call takes only groups registered under no
+    // id. (A call that reads as detaching may take a task's group again:
+    // the task's record ends with its notification, its leftover does not.)
+    let known: std::collections::BTreeSet<i32> = Group::all(st)
+        .into_iter()
+        .filter(|g| crate::model::Activity::load(st, &g.id).gone_at == 0)
+        .map(|g| g.pgid)
+        .collect();
     let mut groups: std::collections::BTreeMap<i32, Vec<&sys::ProcInfo>> = Default::default();
     for p in snap.mine() {
         if p.start_us < since_us
-            || p.start_us >= until_us
             || p.pgid <= 0
+            || (window.proof_only && known.contains(&p.pgid))
             || !window.holds_group(p.pgid as u64)
             || (p.ppid > 1 && snap.procs.get(&p.ppid).is_some_and(|pp| pp.pgid != p.pgid))
         {
@@ -522,18 +693,33 @@ pub fn register_detached(
         // Another id is not proof against: the variable is fixed at exec and
         // need not follow `/clear` or a resume.
         let this_session = sys::env_var(p.pid, "CLAUDE_CODE_SESSION_ID").as_deref() == Some(sid);
+        // Without pid marks (Windows) the end of a call's window is the
+        // second the next call began, and calls sent together begin in the
+        // same second: two detached children were claimed by no call (8
+        // Dec). A child carrying this session's id is this session's, so
+        // the first call to see it takes it; the others find it registered.
+        if p.start_us >= until_us && !(window.mark == 0 && cfg!(windows) && this_session) {
+            continue;
+        }
         if snap.procs.contains_key(&p.pgid) && !(p.pgid == p.pid && p.ppid == 1 && this_session) {
             // Its group leader is alive: not left behind, unless it is that
             // leader, orphaned, and of this session (a `setsid` daemon).
             continue;
         }
-        let here = this_session || sys::cwd(p.pid).is_some_and(|c| folders.contains(&c));
+        let here = this_session
+            || (!window.proof_only
+                && sys::cwd(p.pid)
+                    .is_some_and(|c| folders.iter().any(|f| crate::paths::same(f, &c))));
         let ours = sys::fds(p.pid).is_some_and(|f| {
-            procs::outputs(&f)
-                .iter()
-                .any(|(path, _, _)| path.contains(&format!("/{sid}/tasks/")))
+            procs::outputs(&f).iter().any(|(path, _, _)| {
+                if cfg!(windows) {
+                    path.replace('\\', "/").contains(&task_marker)
+                } else {
+                    path.contains(&task_marker)
+                }
+            })
         });
-        if here || ours {
+        if here || (ours && !window.proof_only) {
             groups.entry(p.pgid).or_default().push(p);
         }
     }
@@ -672,13 +858,13 @@ pub fn watch_running(st: &Store, sid: &str) -> bool {
 
 /// Check-ins for an active main agent when no watcher is running: sample
 /// this session's groups, at most once a minute, and tell what is due.
-fn hook_checkin(st: &Store, sid: &str, now: u64) -> Option<String> {
+fn hook_checkin(st: &Store, sid: &str, now: u64, at_stop: bool) -> Option<String> {
     if watch_running(st, sid) {
         return None;
     }
     let mark = format!("hookcheck-{sid}");
     let last = st.read("throttle", &mark).map(|v| u(&v, "at")).unwrap_or(0);
-    if now.saturating_sub(last) < HOOK_CHECK_SECS {
+    if !at_stop && now.saturating_sub(last) < HOOK_CHECK_SECS {
         return None;
     }
     let _ = st.write(
@@ -695,7 +881,11 @@ fn hook_checkin(st: &Store, sid: &str, now: u64) -> Option<String> {
     }
     let snap = Snapshot::take().ok()?;
     for mut g in groups {
-        if g.pgid == 0 && activity::resolve(&mut g, &snap) {
+        if (g.pgid == 0 && activity::resolve(&mut g, &snap))
+            || (g.pgid != 0
+                && crate::model::Activity::load(st, &g.id).gone_at == 0
+                && activity::resolve_again(&mut g, &snap))
+        {
             let _ = g.save(st);
         }
         activity::sample(st, &g, &snap, now);

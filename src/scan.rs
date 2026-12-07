@@ -48,11 +48,26 @@ fn command_of(leader: Option<&ProcInfo>, ps: &[&ProcInfo]) -> (String, String) {
 
 /// The group is Vigil's own watcher, a Claude process, or Vigil itself.
 fn excluded(ps: &[&ProcInfo]) -> bool {
-    let me = std::process::id() as i32;
+    // This process and what started it: the shell of the call that runs
+    // the scan is not a task to find.
+    let mut own = vec![std::process::id() as i32];
+    while let Some(up) = sys::info(*own.last().unwrap()).map(|i| i.ppid) {
+        if up <= 1 || own.contains(&up) || own.len() >= 16 {
+            break;
+        }
+        own.push(up);
+    }
     ps.iter().any(|p| {
-        p.pid == me
+        own.contains(&p.pid)
             || procs::is_claude(p)
-            || sys::argv(p.pid).is_some_and(|a| shell::runs_vigil_watch(&shell::unwrap_claude(&a)))
+            || sys::argv(p.pid).is_some_and(|a| {
+                // The arguments themselves first: read as a shell line, a
+                // Windows path loses its backslashes.
+                let prog = a.first().map(|a0| crate::paths::file_name(a0).to_string());
+                let direct = prog.is_some_and(|n| n == "vigil" || n == "vigil.exe")
+                    && a.get(1).is_some_and(|w| w == "watch");
+                direct || shell::runs_vigil_watch(&shell::unwrap_claude(&a))
+            })
     })
 }
 
@@ -63,6 +78,13 @@ fn excluded(ps: &[&ProcInfo]) -> bool {
 /// a bundle path alone is not enough (adversarial run 2, 6 Dec: an orphaned
 /// `python3 -m http.server` was never reported).
 pub fn desktop_app(command: &str) -> bool {
+    if cfg!(windows) {
+        // Windows' own programs. Other windowed programs are never
+        // candidates there: only a console's leftovers are (see `scan_in`).
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let c = command.trim_start_matches('"').to_ascii_lowercase();
+        return c.starts_with(&format!("{}\\", root.to_ascii_lowercase()));
+    }
     // Whole command: an app's own path may hold spaces ("Visual Studio Code.app").
     command.starts_with("/System/")
         || (command.starts_with("/Applications/")
@@ -217,6 +239,9 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
         .into_iter()
         .filter(|p| p.len() > 1)
         .map(|p| {
+            if cfg!(windows) {
+                return crate::paths::real(&p);
+            }
             std::fs::canonicalize(&p)
                 .map(|c| c.to_string_lossy().into_owned())
                 .unwrap_or(p)
@@ -227,6 +252,12 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
             if known.contains_key(&pgid) || !snap.orphaned(pgid) || excluded(ps) {
                 continue;
             }
+            // Windows: every windowed program is a group of its own with no
+            // living parent to speak of. Only what a console's creator left
+            // behind (a shell that returned) is an agent's leftover.
+            if cfg!(windows) && snap.procs.contains_key(&pgid) {
+                continue;
+            }
             let leader = snap.procs.get(&pgid);
             let (command, hash) = command_of(leader, ps);
             if desktop_app(&command) {
@@ -235,10 +266,7 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
             let Some(cwd) = sys::cwd(ps[0].pid) else {
                 continue;
             };
-            let Some(project) = projects
-                .iter()
-                .find(|p| cwd == **p || cwd.starts_with(&format!("{p}/")))
-            else {
+            let Some(project) = projects.iter().find(|p| crate::paths::within(&cwd, p)) else {
                 continue;
             };
             let first = ps.iter().map(|p| p.start_us).min().unwrap_or(0);
@@ -278,6 +306,19 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
 mod tests {
     use super::desktop_app;
 
+    #[cfg(windows)]
+    #[test]
+    fn only_windows_own_programs_are_desktop_apps() {
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        assert!(desktop_app(&format!(r"{root}\System32\notepad.exe x.txt")));
+        assert!(desktop_app(&format!(r#""{root}\explorer.exe""#)));
+        assert!(!desktop_app(
+            r#""C:\Program Files\Git\usr\bin\sleep.exe" 250"#
+        ));
+        assert!(!desktop_app("node server.js"));
+    }
+
+    #[cfg(not(windows))]
     #[test]
     fn interpreters_in_bundles_are_not_desktop_apps() {
         assert!(desktop_app(

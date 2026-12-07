@@ -167,6 +167,16 @@ pub fn cd_dirs(cmd: &str) -> Vec<String> {
 /// (`zsh -c 'source <snapshot> ... && eval '<command>' < /dev/null && pwd -P >| ...'`),
 /// from the wrapper's argv. Other argv is joined as it is.
 pub fn unwrap_claude(argv: &[String]) -> String {
+    // On Windows Claude Code hands the command to Git Bash on its standard
+    // input and to PowerShell in its environment: the arguments hold only
+    // Claude Code's own wrapper.
+    if argv.len() >= 3
+        && argv.iter().any(|a| {
+            a.contains("__CLAUDE_MARK_PATH") || a.contains("CLAUDE_CODE_SHELL_LAUNCHER_SCRIPT")
+        })
+    {
+        return CLAUDE_SHELL.to_string();
+    }
     if argv.len() >= 3 && argv[1] == "-c" && argv[2].contains("shell-snapshots/snapshot-") {
         let t = tokens(&argv[2]);
         if let Some(i) = t.iter().position(|w| w == "eval") {
@@ -178,11 +188,15 @@ pub fn unwrap_claude(argv: &[String]) -> String {
     argv.join(" ")
 }
 
+/// What stands in for the command of a Claude Code shell whose arguments do
+/// not hold it (Windows).
+pub const CLAUDE_SHELL: &str = "(Claude Code shell: its command is not in its arguments)";
+
 /// The command runs `vigil watch`: Vigil's own watcher, never a watched group.
 pub fn runs_vigil_watch(cmd: &str) -> bool {
     let t = tokens(cmd);
     t.windows(2).any(|w| {
-        let prog = w[0].rsplit('/').next().unwrap_or("");
+        let prog = crate::paths::file_name(&w[0]);
         (prog == "vigil" || prog == "vigil.exe") && w[1] == "watch"
     })
 }
@@ -196,7 +210,12 @@ fn script_text(t: &[String], base: &str) -> Vec<String> {
     let shells = ["sh", "bash", "zsh", "dash", "ksh"];
     let mut paths = Vec::new();
     for i in command_words(t) {
-        let prog = t[i].rsplit('/').next().unwrap_or("");
+        let prog = crate::paths::file_name(&t[i]);
+        let prog = if cfg!(windows) {
+            prog.strip_suffix(".exe").unwrap_or(prog)
+        } else {
+            prog
+        };
         if shells.contains(&prog) {
             if let Some(p) = t[i + 1..]
                 .iter()
@@ -216,10 +235,10 @@ fn script_text(t: &[String], base: &str) -> Vec<String> {
         .filter_map(|p| {
             // A relative path is the folder's the command runs in (adversarial
             // run 3, 6 Dec: `cd w && bash ./poll.sh` was not read).
-            if p.starts_with('/') {
-                Some(p)
-            } else if base.starts_with('/') && !p.contains('$') && !p.starts_with('~') {
-                Some(format!("{}/{p}", base.trim_end_matches('/')))
+            if crate::paths::is_abs(&p) {
+                Some(crate::paths::native(&p))
+            } else if crate::paths::is_abs(base) && !p.contains('$') && !p.starts_with('~') {
+                Some(crate::paths::join(base, &p))
             } else {
                 None
             }
@@ -250,14 +269,17 @@ pub fn folder_after_cds(cmd: &str, cwd: &str) -> String {
     for d in cd_dirs(cmd) {
         if d.contains('$') || d.contains('`') || d == "-" {
             base.clear();
-        } else if d.starts_with('/') {
-            base = d;
+        } else if crate::paths::is_abs(&d) {
+            base = crate::paths::native(&d);
         } else if let Some(rest) = d.strip_prefix("~/") {
-            base = std::env::var("HOME")
-                .map(|h| format!("{h}/{rest}"))
-                .unwrap_or_default();
-        } else if base.starts_with('/') {
-            base = format!("{}/{d}", base.trim_end_matches('/'));
+            let h = crate::paths::home();
+            base = if h.is_empty() {
+                String::new()
+            } else {
+                crate::paths::join(&h, rest)
+            };
+        } else if crate::paths::is_abs(&base) {
+            base = crate::paths::join(&base, &d);
         }
     }
     base

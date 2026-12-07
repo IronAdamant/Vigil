@@ -39,7 +39,7 @@ Usage:
 
 DURATION is 90s, 20m, 1h30m or plain seconds. WHO defaults to main inside
 Claude Code, user elsewhere. State lives in $VIGIL_STATE_DIR, else
-$XDG_STATE_HOME/vigil, else ~/.local/state/vigil.
+$XDG_STATE_HOME/vigil, else ~/.local/state/vigil (Windows: %LOCALAPPDATA%\\vigil).
 
 Exit status: 0 done, 1 refused (or a kill left survivors), 2 error.
 ";

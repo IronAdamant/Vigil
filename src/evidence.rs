@@ -42,6 +42,16 @@ fn final_summary(out: &str, listening: bool) -> bool {
         })
 }
 
+/// A signal's name as shown: Windows counts all reads and writes, not
+/// storage alone, so "disk" is "I/O" there.
+fn signal_name(s: &str) -> &str {
+    if cfg!(windows) && s == "disk" {
+        "I/O"
+    } else {
+        s
+    }
+}
+
 pub fn hint(g: &Group, a: &Activity, last: &[String]) -> Option<String> {
     let cmd = g.command.to_lowercase();
     let out = last.join("\n").to_lowercase();
@@ -56,7 +66,7 @@ pub fn hint(g: &Group, a: &Activity, last: &[String]) -> Option<String> {
         let has = |w: &str| {
             words
                 .iter()
-                .any(|t| t == w || t.ends_with(&format!("/{w}")))
+                .any(|t| t == w || crate::paths::file_name(t) == w)
         };
         let flag = if has("jest") {
             "if you rerun it, add --forceExit (--detectOpenHandles names what stays open)"
@@ -99,7 +109,12 @@ pub fn hint(g: &Group, a: &Activity, last: &[String]) -> Option<String> {
             crate::model::fmt_duration(left)
         ));
     }
-    if cmd.contains(" dev") || cmd.contains("serve") || cmd.contains("server") {
+    // Not when it did say so: the hint was given to a process whose last
+    // line was "server ready" (8 Dec).
+    let said_ready = ["ready", "listening", "started", "running at", "running on"]
+        .iter()
+        .any(|w| out.contains(w));
+    if !said_ready && (cmd.contains(" dev") || cmd.contains("serve") || cmd.contains("server")) {
         return Some(
             "a server that never said it was ready; rerun once with a time limit, then report"
                 .into(),
@@ -128,7 +143,7 @@ fn signals(g: &Group, a: &Activity) -> String {
     if a.idle_samples == 0 {
         return format!(
             "active in the last sample ({}), CPU {}.{:02} %, {}",
-            a.last_signal,
+            signal_name(&a.last_signal),
             a.cpu_bp / 100,
             a.cpu_bp % 100,
             ports
@@ -141,9 +156,10 @@ fn signals(g: &Group, a: &Activity) -> String {
             "under the 1 % floor"
         };
     format!(
-        "no output growth, CPU {}.{:02} % ({floor}), no disk I/O, {}, {}",
+        "no output growth, CPU {}.{:02} % ({floor}), no {}, {}, {}",
         a.cpu_bp / 100,
         a.cpu_bp % 100,
+        if cfg!(windows) { "I/O" } else { "disk I/O" },
         if a.conns.is_empty() {
             "no connections"
         } else {
@@ -190,14 +206,18 @@ pub fn block(f: &Finding, now: u64) -> String {
             if a.last_signal.is_empty() {
                 "start"
             } else {
-                &a.last_signal
+                signal_name(&a.last_signal)
             }
         ));
     }
     s.push_str(&format!("  now:       {}\n", signals(g, a)));
     let mut notes = Vec::new();
     if a.orphaned {
-        notes.push("orphaned (parent is launchd)");
+        notes.push(if cfg!(windows) {
+            "orphaned (the shell that started it is gone)"
+        } else {
+            "orphaned (parent is launchd)"
+        });
     }
     let stopped = if a.stopped.is_empty() {
         String::new()

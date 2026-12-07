@@ -8,8 +8,8 @@ tells the main agent, with evidence. The agent decides; Vigil carries out the
 kill it asks for, announced and proven.
 
 One std-only Rust crate, no dependencies: the `vigil` CLI and the `vigil-mcp`
-stdio server (`vigil mcp` is the same program). macOS first; Linux and
-Windows compile but report that process reading is not supported yet.
+stdio server (`vigil mcp` is the same program). macOS and 64-bit Windows;
+Linux compiles but reports that process reading is not supported yet.
 `SPEC.md` is the authority.
 
 ## Why
@@ -37,7 +37,8 @@ new connection, and nobody holds the awaited file open for writing.
   - a group runs past the time the agent said it would take, and is idle;
   - a wait cannot complete: the pattern is absent and no process writes the file
     (for `grep -r`, any file in the folder);
-  - a leftover nobody waits on has been idle for 45 minutes;
+  - a leftover nobody waits on has been idle for 5 minutes (asked again
+    every 45);
   - processes from an ended session are still running.
 - **Shows evidence** with each check-in: the signals, the last output lines,
   who waits (including a main agent waiting through a sub-agent), and a
@@ -81,6 +82,13 @@ only. In `~/.claude/settings.json`:
   }
 }
 ```
+
+The `Stop` hook holds the main agent back once when something is due a
+decision as it stops, with the check-in as the reason, and once when
+background tasks still run and no `vigil watch` does.
+
+On Windows, give the `PreToolUse` entry the matcher `Bash|PowerShell`:
+Claude Code has both shell tools there.
 
 The session start brief tells the main agent to run
 `vigil watch --session <id>` with `run_in_background` when it starts
@@ -142,12 +150,41 @@ vigil: ttest "run the test suite" (waited-on-and-idle, task, owner main, session
 ```
 
 State lives outside any repository: `$VIGIL_STATE_DIR`, else
-`$XDG_STATE_HOME/vigil`, else `~/.local/state/vigil`. Records of ended
-sessions are removed a week after their last process is gone.
+`$XDG_STATE_HOME/vigil`, else `~/.local/state/vigil` (on Windows
+`%LOCALAPPDATA%\vigil`). Records of ended sessions are removed a week after
+their last process is gone.
+
+## On Windows
+
+Windows has no process groups, and a program started from Git Bash shows as
+an orphan in the process tree. What the processes of one tool call share is
+their console: Claude Code starts each shell without a window, so each call
+has a console of its own and its children stay attached to it, also after
+`nohup` or `&`. Vigil's group there is the console, numbered by the shell
+that made it (SPEC.md section 17). What differs from macOS:
+
+- A kill ends every process of the group at once. Windows has no TERM, so
+  nothing gets the two seconds to tidy up.
+- The byte counter holds everything a process read and wrote (files, pipes,
+  sockets), where macOS counts storage only. A process that writes only its
+  own log is busy through it; a file it opens besides its output is not
+  listed by name.
+- A child that asks for a new console (`Start-Process` without
+  `-NoNewWindow`, `start` in `cmd`) is a group of its own. Left behind by a
+  call, it is registered when it runs in the call's folder or carries the
+  session's id.
+- PowerShell calls are registered, watched and killed like Bash calls, but
+  PowerShell is not read as a language: a poll loop written in it is judged
+  by its CPU and bytes alone, and "cannot arrive" is found only for waits
+  written for Bash.
+- A process suspended as a whole is named as stopped; there is no SIGCONT to
+  send it.
 
 ## Limits
 
-- macOS only for process reading in this version (libproc, kqueue, no root).
+- macOS (libproc, kqueue) and 64-bit Windows (the process table, the
+  process environment block, process handles) in this version, no root or
+  administrator needed. Elevated processes and other users' are not read.
 - The hook fields `backgroundTaskId`, `backgroundOutputPath` and
   `background_tasks` are not in Claude Code's public docs (seen in 2.1.337).
   If they go away, `vigil scan` still finds task shells by their output files.
@@ -168,4 +205,6 @@ cargo test
 
 `tests/scenarios.rs` runs the SPEC.md section 15 scenarios against the stall
 fixtures in `tests/fixtures` (C programs that hang the way real tools do),
-with a 1 s sample period. MIT licence.
+with a 1 s sample period. On Windows `tests/scenarios_windows.rs` runs the
+same scenarios through Git Bash against `tests/fixtures/stall.rs`, built as
+the `stall` example, so no C compiler is needed. MIT licence.

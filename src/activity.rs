@@ -17,6 +17,20 @@ pub const CPU_FLOOR_BP: u64 = 100;
 /// runs inside the wait (`make -j & wait`, a build script ending in `wait`):
 /// busy (adversarial run 2, 6 Dec: 230 sample scripts read as waits).
 pub const WAIT_CPU_FLOOR_BP: u64 = 1000;
+/// The byte floor for a wait command on Windows, per sample. The counter
+/// there holds all a process read and wrote, and every program Git Bash
+/// starts reads a few kilobytes as it loads (measured: 2.4 KiB for a
+/// `sleep`), so each round of a poll loop moves it. Under 1 MiB a sample is
+/// the poll, not work. Elsewhere the counter is storage only and any byte
+/// counts.
+pub const WAIT_IO_FLOOR_BYTES: u64 = if cfg!(windows) { 1 << 20 } else { 0 };
+/// The byte floor for any group on Windows, per second of the sample's
+/// window. The counter there also holds what a process trickles over a
+/// socket or a device: a quiet `ping` moves 47 bytes a second (measured, 8
+/// Dec) and read as busy for good, so it was never reported as stale.
+/// Under 128 bytes a second is not work. Output growth, CPU and new
+/// connections count as before. Elsewhere any byte counts.
+pub const IO_FLOOR_BYTES_PER_SEC: u64 = if cfg!(windows) { 128 } else { 0 };
 /// Shortest window between two samples, seconds.
 pub const MIN_WINDOW: u64 = 5;
 /// The watcher's sample period, seconds (SPEC.md section 4).
@@ -68,6 +82,24 @@ pub fn resolve(g: &mut Group, snap: &Snapshot) -> bool {
             }
             return true;
         }
+    }
+    false
+}
+
+/// Windows: a task found in its first moments can be recorded under a number
+/// its group does not keep (Git's `bin\bash.exe` launcher, seen before the
+/// shell it starts has made the console, is a group of its own until then).
+/// If nothing is left under the recorded number while something still holds
+/// the task's output file, find the group again. Returns whether it changed.
+pub fn resolve_again(g: &mut Group, snap: &Snapshot) -> bool {
+    if !cfg!(windows) || g.pgid == 0 || g.output.is_empty() || !live_members(g, snap).is_empty() {
+        return false;
+    }
+    let mut again = g.clone();
+    again.pgid = 0;
+    if resolve(&mut again, snap) && again.pgid != g.pgid {
+        *g = again;
+        return true;
     }
     false
 }
@@ -212,17 +244,44 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
     // A wait's own CPU is its polling (on macOS a `grep; sleep 2` loop costs
     // about 0.85 % of a core in process starts alone), not work: for a wait
     // command, CPU counts only above the wait floor (10 % of a core).
-    let floor = if crate::shell::is_wait_at(&g.command, &g.project) {
+    let is_wait = crate::shell::is_wait_at(&g.command, &g.project);
+    let floor = if is_wait {
         WAIT_CPU_FLOOR_BP
     } else {
         CPU_FLOOR_BP
     };
     let cpu_busy = cpu_bp >= floor;
-    let disk_busy = disk_delta > 0;
+    let io_floor = IO_FLOOR_BYTES_PER_SEC * window;
+    let disk_busy = disk_delta
+        > if is_wait {
+            WAIT_IO_FLOOR_BYTES.max(io_floor)
+        } else {
+            io_floor
+        };
 
     if first {
         a.first_seen = now;
-        a.last_active = now.max(g.registered.min(now));
+        // The first look may come long after the group started (with no
+        // watcher, samples come only with hook calls): the idle clock
+        // starts at the last thing known to have happened, not at the look
+        // (8 Dec: a task idle for 73 s read "active 2 s ago" as the agent
+        // stopped). That is its registration, its newest member's start,
+        // or the last write to its output, whichever is latest.
+        let started = alive
+            .iter()
+            .filter_map(|e| entry_parts(e))
+            .map(|(_, s, _, _)| s / 1_000_000)
+            .max()
+            .unwrap_or(0);
+        let written_at = outputs
+            .iter()
+            .filter_map(|(p, _, _)| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+            .filter_map(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .max()
+            .unwrap_or(0);
+        let known = g.registered.max(started).max(written_at).min(now);
+        a.last_active = if known == 0 { now } else { known };
         a.last_signal = "start".into();
         a.idle_samples = 0;
     } else {
@@ -283,7 +342,19 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
 /// shells around it are all the group runs (adversarial run 3, 6 Dec: a
 /// plain `sleep 900` got "rerun with a time limit"). `(0, "")` otherwise.
 fn sleeping(members: &[&sys::ProcInfo]) -> (u64, String) {
-    const SHELLS: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "nohup", "timeout"];
+    const SHELLS: [&str; 10] = [
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "nohup",
+        "timeout",
+        // Windows: the shells Claude Code starts a call with.
+        "cmd",
+        "powershell",
+        "pwsh",
+    ];
     let mut until = 0;
     let mut args = String::new();
     for p in members {

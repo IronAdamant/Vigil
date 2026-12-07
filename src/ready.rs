@@ -18,7 +18,7 @@ pub fn report(st: &Store) -> Value {
             "unsupported",
             format!("cannot read processes on this system: {e}"),
             Value::str(
-                "Vigil reads processes on macOS in this version; Linux and Windows come later",
+                "Vigil reads processes on macOS and 64-bit Windows in this version; Linux comes later",
             ),
         ),
         (Ok(_), false) => (

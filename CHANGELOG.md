@@ -2,6 +2,57 @@
 
 ## 0.1.0 (unreleased)
 
+Stale processes are said sooner (SPEC.md section 17, 8 December 2026):
+
+- An idle group nobody waits on is brought to the main agent after 5
+  minutes (ten idle samples), not 45; it is asked again every 45 minutes.
+  A group inside the time given with `vigil expect` is left alone.
+- The `Stop` hook holds the main agent back once, with the check-in as its
+  reason, when something is due a decision as it stops and no watcher runs.
+- One idle sample taken two periods after the last activity counts as a
+  minute idle: with no watcher, samples come only with hook calls.
+- A group's idle clock starts at its registration, its newest member's
+  start or its last output, not at Vigil's first look at it.
+- Stopping with background tasks still running and no watcher is held
+  back once, to ask for a kill or for `vigil watch`: after a stop no hook
+  runs, so nothing else could say that a task went idle.
+- Windows: under 128 bytes a second is not activity (a quiet `ping`
+  read busy for good).
+- The session start line lists this session's watched groups and the
+  time, so a resumed session is told again.
+- After every returned shell call, an orphan started during it that
+  carries this session's id is registered as its leftover, whether or not
+  the command reads as detaching.
+- A wait that cannot complete is held back for 5 minutes while another
+  task of the session is busy, then reported with that said. Before, one
+  long busy task hid it for good.
+- The "server that never said it was ready" hint is not given when the
+  output says ready, listening or started.
+
+Windows (SPEC.md section 17, 8 December 2026):
+
+- Vigil reads processes on 64-bit Windows: `src/sys/windows.rs`, std only
+  (kernel32, ntdll, advapi32, iphlpapi). `vigil ready` answers ready there.
+- The group is the console of the tool call, numbered by the shell that
+  made it; it keeps its number when that shell exits. Git Bash children,
+  which Windows shows as orphans, stay in it.
+- Both Claude Code shell tools are registered: `Bash` (Git Bash) and
+  `PowerShell`. Task files are found under `...\claude\<project>\<session>\tasks`.
+- Paths in Bash commands (`/c/x`, `/tmp/x`, `C:/x`) are read as the Windows
+  paths they name. The state folder is `%LOCALAPPDATA%\vigil`.
+- A kill ends every process of the group at once (no TERM on Windows),
+  announced and proven as elsewhere.
+- For a wait command, under 1 MiB read or written per sample is its
+  polling, not work: the counter there holds all I/O, and each program Git
+  Bash starts reads a few kilobytes as it loads.
+- Fixed after a run in a real Windows session: console hosts are not
+  listed as processes (one was registered as a second leftover), `vigil
+  scan` no longer registers Vigil's own watcher or the call that runs it,
+  and the orphan note does not name launchd on Windows.
+- Tests: `tests/sys_windows.rs` (the OS layer) and
+  `tests/scenarios_windows.rs` (20 scenarios through Git Bash), run by CI on
+  `windows-latest`.
+
 Third and fourth adversarial runs (SPEC.md section 17, 6 December 2026):
 
 - A detached child belongs to the call that started it: a call's own
