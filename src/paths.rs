@@ -87,12 +87,24 @@ pub fn join(base: &str, rel: &str) -> String {
 }
 
 /// The path with links resolved when it exists, else as given; in this
-/// system's form.
+/// system's form. On Windows a file that does not exist yet is resolved
+/// through the nearest folder that does, so a short name on the way
+/// (`RUNNER~1` for `runneradmin`) becomes the name the OS reports.
 pub fn real(p: &str) -> String {
     let n = native(p);
-    match std::fs::canonicalize(&n) {
-        Ok(c) => native(&c.to_string_lossy()),
-        Err(_) => n,
+    let full = std::path::Path::new(&n);
+    let mut at = full;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(at) {
+            return match full.strip_prefix(at) {
+                Ok(rest) if !rest.as_os_str().is_empty() => native(&c.join(rest).to_string_lossy()),
+                _ => native(&c.to_string_lossy()),
+            };
+        }
+        match at.parent() {
+            Some(up) if cfg!(windows) && !up.as_os_str().is_empty() => at = up,
+            _ => return n,
+        }
     }
 }
 
@@ -137,6 +149,19 @@ pub fn home() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_file_is_resolved_through_its_folder() {
+        let dir = std::env::temp_dir();
+        let dir = dir.to_string_lossy();
+        let missing = join(&dir, r"vigil-no-such-folder\out.log");
+        assert_eq!(
+            real(&missing),
+            join(&real(&dir), r"vigil-no-such-folder\out.log")
+        );
+        assert_eq!(real(r"Q:\nowhere\x"), r"Q:\nowhere\x");
+    }
 
     #[cfg(unix)]
     #[test]

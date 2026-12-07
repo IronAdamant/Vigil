@@ -135,7 +135,8 @@ fn file_fds_show_path_size_and_write() {
             ..
         } => {
             assert!(
-                vigil::paths::same(path, &out.to_string_lossy()),
+                // The temp folder may be named in its short form.
+                vigil::paths::same(path, &vigil::paths::real(&out.to_string_lossy())),
                 "{path} is not {out:?}"
             );
             assert!(*write);
