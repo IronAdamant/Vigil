@@ -471,22 +471,27 @@ fn kill_announces_and_proves() {
         return;
     };
     let c = e.task("tkill", &format!("{} & wait", fx("quiet")));
-    // On a slow machine the first look can find Git's launcher alone,
-    // before the shell it starts has made the console: the next samples
-    // find the group again (seen on CI, 8 Dec).
-    let mut g = e.resolved("tkill");
-    for _ in 0..10 {
-        if g.members.len() >= 2 {
-            break;
-        }
-        g = e.resolved("tkill");
-    }
-    assert!(g.members.len() >= 2, "shell and fixture: {g:?}");
+    // The record lists who was there at the first look, which on a slow
+    // machine is the shell alone (seen on CI, 8 Dec): count who is in the
+    // group now, which is what a kill ends.
+    let g = e.resolved("tkill");
+    let child = stall_pid(&g);
+    let now: Vec<i32> = vigil::sys::all_pids()
+        .unwrap()
+        .into_iter()
+        .filter_map(vigil::sys::info)
+        .filter(|i| i.pgid == g.pgid)
+        .map(|i| i.pid)
+        .collect();
+    assert!(
+        now.len() >= 2 && now.contains(&child),
+        "shell and fixture: {now:?} {g:?}"
+    );
     let (code, out, err) = e.vigil(&["kill", "tkill", "--reason", "test"]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(out.contains("killed tkill"), "{out}");
-    for m in &g.members {
-        assert!(!alive(m.pid), "pid {} survived", m.pid);
+    for pid in &now {
+        assert!(!alive(*pid), "pid {pid} survived");
     }
     let text = std::fs::read_to_string(e.output_path("tkill")).unwrap();
     assert!(
