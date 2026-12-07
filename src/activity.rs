@@ -251,13 +251,11 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
         CPU_FLOOR_BP
     };
     let cpu_busy = cpu_bp >= floor;
-    let io_floor = IO_FLOOR_BYTES_PER_SEC * window;
-    let disk_busy = disk_delta
-        > if is_wait {
-            WAIT_IO_FLOOR_BYTES.max(io_floor)
-        } else {
-            io_floor
-        };
+    // Two floors, either of which a sample must clear: the wait's own, and
+    // the trickle floor for the length of the window.
+    let wait_floor = if is_wait { WAIT_IO_FLOOR_BYTES } else { 0 };
+    let trickle_floor = IO_FLOOR_BYTES_PER_SEC.saturating_mul(window);
+    let disk_busy = disk_delta > wait_floor && disk_delta > trickle_floor;
 
     if first {
         a.first_seen = now;

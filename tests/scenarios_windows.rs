@@ -471,7 +471,16 @@ fn kill_announces_and_proves() {
         return;
     };
     let c = e.task("tkill", &format!("{} & wait", fx("quiet")));
-    let g = e.resolved("tkill");
+    // On a slow machine the first look can find Git's launcher alone,
+    // before the shell it starts has made the console: the next samples
+    // find the group again (seen on CI, 8 Dec).
+    let mut g = e.resolved("tkill");
+    for _ in 0..10 {
+        if g.members.len() >= 2 {
+            break;
+        }
+        g = e.resolved("tkill");
+    }
     assert!(g.members.len() >= 2, "shell and fixture: {g:?}");
     let (code, out, err) = e.vigil(&["kill", "tkill", "--reason", "test"]);
     assert_eq!(code, 0, "{out}{err}");
