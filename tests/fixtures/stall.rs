@@ -111,6 +111,30 @@ fn main() {
                 .status();
             println!("left one behind");
         }
+        // Works a fifth of the time, silently: over the CPU floor without
+        // taking a core from the scenarios running beside it.
+        // Ends by itself after a minute: it has no console, so nothing
+        // ends it with its scenario if the scan never found it, and a
+        // running copy keeps this file from being rebuilt.
+        "light" => {
+            let end = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < end {
+                spin(60);
+                std::thread::sleep(Duration::from_millis(240));
+            }
+        }
+        // Waits, silent, while a copy of itself with no console (a group
+        // of its own) does the work, writing to the same output.
+        #[cfg(windows)]
+        "proxy" => {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            let _ = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("light")
+                .stdin(std::process::Stdio::null())
+                .creation_flags(DETACHED_PROCESS)
+                .status();
+        }
         // Holds on and says so once.
         _ => {
             println!("holding on");

@@ -20,6 +20,14 @@ section 17, 8 December 2026):
   passed without a change to Vigil.
 - Linux is not supported and is left to forks; it still compiles, and CI
   still builds it. `vigil ready` there says so.
+- Windows names an older build too: a reinstall there renames the running
+  program's file away, and the file a process runs is compared with the
+  one now at the name it was started under.
+- Windows tests for busy by proxy (a child with no console doing the
+  work) and for a file deleted while a process writes to it.
+- A task whose output is also written by a child that left its group is
+  recorded as its shell, not as that child (seen on Windows, where pids
+  come in no order).
 
 Stale processes are said sooner (SPEC.md section 17, 8 December 2026):
 

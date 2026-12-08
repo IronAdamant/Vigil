@@ -71,6 +71,7 @@ extern "system" {
         options: u32,
     ) -> i32;
     fn GetFileType(h: Handle) -> u32;
+    fn QueryFullProcessImageNameW(h: Handle, flags: u32, name: *mut u16, len: *mut u32) -> i32;
     fn GetFinalPathNameByHandleW(h: Handle, buffer: *mut u16, len: u32, flags: u32) -> u32;
     fn GetFileSizeEx(h: Handle, size: *mut i64) -> i32;
     fn GetFileInformationByHandleEx(h: Handle, class: u32, buffer: *mut c_void, size: u32) -> i32;
@@ -656,10 +657,68 @@ fn open_read(pid: i32) -> Option<Proc> {
     Proc::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)
 }
 
-/// Not read in this version. Windows refuses to delete a running program's
-/// file; a rename-and-replace reinstall can happen, and goes unnoticed here.
-pub fn program(_pid: i32) -> Option<Program> {
-    None
+/// The file now at `path`: volume serial number, file index, link count.
+pub fn file_id(path: &str) -> Option<(u64, u64, u32)> {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: wide is NUL-terminated; no security attributes or template.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_ALL,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            0,
+        )
+    };
+    if h == INVALID_HANDLE || h == 0 {
+        return None;
+    }
+    let file = OwnFile(h);
+    // BY_HANDLE_FILE_INFORMATION: thirteen 32-bit fields; the volume serial
+    // number is the eighth, the link count the eleventh, the index the last
+    // two.
+    let mut info = [0u32; 13];
+    // SAFETY: file.0 is a live handle; info is the structure's size.
+    if unsafe { GetFileInformationByHandle(file.0, &mut info) } == 0 {
+        return None;
+    }
+    Some((
+        info[7] as u64,
+        (info[11] as u64) << 32 | info[12] as u64,
+        info[10],
+    ))
+}
+
+/// The program file a process runs. Windows refuses to delete a running
+/// program's file but lets it be renamed, which is how a reinstall replaces
+/// it: the process then reports the file's new name, while its parameters
+/// keep the name it was started under. `path` is the name it was started
+/// under; the numbers are those of the file it runs (checked on 8 December
+/// 2026 against a copy of the fixture renamed and replaced while it ran).
+pub fn program(pid: i32) -> Option<Program> {
+    let p = open_read(pid)?;
+    let mut buf = vec![0u16; 0x8000];
+    let mut len = buf.len() as u32;
+    // SAFETY: buf holds len characters; len is updated to those written.
+    if unsafe { QueryFullProcessImageNameW(p.0, 0, buf.as_mut_ptr(), &mut len) } == 0 {
+        return None;
+    }
+    let now = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    let (dev, ino, links) = file_id(&now)?;
+    // RTL_USER_PROCESS_PARAMETERS.ImagePathName.
+    let started = params(&p)
+        .and_then(|pr| param_string(&p, &pr, 0x60, 0x8000))
+        .filter(|s| !s.is_empty())
+        .map(|s| plain_path(&s))
+        .unwrap_or_else(|| now.clone());
+    Some(Program {
+        path: started,
+        dev,
+        ino,
+        links,
+    })
 }
 
 /// The process's current directory, without a trailing separator.

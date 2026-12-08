@@ -274,7 +274,18 @@ pub fn exe(pid: i32) -> Exe {
             Err(_) => Exe::Unknown,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // A running program's file cannot be deleted here, only renamed
+        // away. With another file at its name it was replaced; with none
+        // (the file or its folder was renamed) nothing is claimed.
+        match sys::file_id(&p.path) {
+            Some((dev, ino, _)) if (dev, ino) == (p.dev, p.ino) => Exe::Current,
+            Some(_) => Exe::Replaced,
+            None => Exe::Unknown,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = p;
         Exe::Unknown

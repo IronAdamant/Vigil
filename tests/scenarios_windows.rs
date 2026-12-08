@@ -326,7 +326,16 @@ fn busy_output_is_silent_even_when_waited_on() {
     e.samples(5);
     let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
     assert!(!out.contains("tbusy"), "busy group reported:\n{out}");
-    assert!(e.state_of("tbusy").starts_with("busy"));
+    // A full period before the next look: sample times are whole seconds,
+    // and two looks a few milliseconds apart on either side of a second
+    // count as a one-second window in which nothing was written (8 Dec).
+    pause(1100);
+    let state = e.state_of("tbusy");
+    assert!(
+        state.starts_with("busy"),
+        "{state}: {:?}",
+        vigil::model::Activity::load(&e.store(), "tbusy")
+    );
     reap(c);
 }
 
@@ -374,9 +383,15 @@ fn dead_producer_means_cannot_arrive() {
     );
     e.main_waits_on(&["twait"]);
     // While the producer runs, the log has a writer: not cannot-arrive.
-    e.samples(3);
+    // Two samples, not three: the producer lives four seconds, and three
+    // samples on a loaded machine outlasted it (8 Dec, once in six runs).
+    e.samples(2);
     assert!(!e.state_of("twait").contains("cannot"));
-    let out = e.stale_until(40, |o| o.contains("cannot-arrive"));
+    // On a loaded machine the poll loop's own CPU can cross the floor in
+    // one sample; the next one reads it idle again.
+    let out = e.stale_until(40, |o| {
+        o.contains("cannot-arrive") && !o.contains("active in the last sample")
+    });
     assert!(out.contains("twait"), "{out}");
     assert!(out.contains(r"\logs\ingest.log open for writing"), "{out}");
     assert!(out.contains("it is a wait, not work"), "{out}");
@@ -920,7 +935,10 @@ fn stopping_beside_a_running_task_is_held_back_once_each() {
     let Some(mut e) = Env::new("stopblock") else {
         return;
     };
-    let c = e.task("tstop", &fx("quiet"));
+    // A task that works for two seconds, then stalls: a task quiet from its
+    // start reads idle to a first stop that comes two periods late (a
+    // loaded machine), and the check-in then comes first.
+    let c = e.task("tstop", &fx("build"));
     let rest = ",\"background_tasks\":[{\"id\":\"tstop\",\"status\":\"running\"}]";
     let first = e.hook("stop", &e.base_json("Stop", rest));
     assert!(first.contains("\"decision\":\"block\""), "{first}");
@@ -1067,4 +1085,38 @@ fn list_all_shows_a_day_of_ended_groups() {
     let (code, _, err) = e.vigil(&["list", "--since", "soon"]);
     assert_eq!(code, 2);
     assert!(err.contains("not a duration"), "{err}");
+}
+
+// The parent waits silently while its child does the work in a group of its
+// own (no console); the parent is busy by proxy once the scan has found the
+// child through the shared output file. (The macOS form uses `setsid`.)
+#[test]
+fn work_in_a_child_without_a_console_keeps_the_parent_busy() {
+    let Some(mut e) = Env::new("proxy") else {
+        return;
+    };
+    let c = e.task("tparent", &fx("proxy"));
+    e.main_waits_on(&["tparent"]);
+    // The scan runs only once the parent would be reported, which on a
+    // loaded machine is later than six samples: the parent is never
+    // reported, and the child is found within the time allowed.
+    let mut list = String::new();
+    for i in 0..30 {
+        let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+        assert!(!out.contains("vigil: tparent"), "{out}");
+        list = e.vigil(&["list"]).1;
+        if i >= 5 && list.contains("detached") {
+            break;
+        }
+        pause(1100);
+    }
+    assert!(list.contains("detached"), "child not found:\n{list}");
+    // Only this scenario's groups: the scan also registers other sessions'
+    // tasks on this machine, which a test must never touch.
+    for g in Group::all(&e.store()) {
+        if g.session == e.sid && g.pgid > 4 {
+            e.pgids.push(g.pgid);
+        }
+    }
+    reap(c);
 }

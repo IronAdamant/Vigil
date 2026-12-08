@@ -280,3 +280,69 @@ fn console_hosts_are_not_listed() {
     assert!(listed.contains(&(shell.id() as i32)));
     assert!(hosts.is_empty(), "{hosts:?}");
 }
+
+// A reinstall on Windows renames the running program's file away and puts
+// the new build at its name: the process is then known to run an old build.
+#[test]
+fn a_replaced_program_is_seen_as_replaced() {
+    use vigil::procs::{exe, Exe};
+    let dir = std::env::temp_dir().join(format!("vigil-prog-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ping = system32("ping.exe");
+    let at = dir.join("tool.exe");
+    std::fs::copy(&ping, &at).unwrap();
+    let mut child = Command::new(&at)
+        .args(["-n", "30", "127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    let before = sys::program(pid).expect("the program is read");
+    assert!(
+        vigil::paths::same(&before.path, &vigil::paths::real(&at.to_string_lossy())),
+        "{before:?}"
+    );
+    assert_eq!(exe(pid), Exe::Current);
+    // Renamed away with nothing at its name: nothing is claimed.
+    std::fs::rename(&at, dir.join("tool.old.exe")).unwrap();
+    assert_eq!(exe(pid), Exe::Unknown);
+    // The new build takes the name.
+    std::fs::copy(&ping, &at).unwrap();
+    assert_eq!(exe(pid), Exe::Replaced);
+    let after = sys::program(pid).unwrap();
+    assert!(vigil::paths::same(&after.path, &before.path), "{after:?}");
+    assert_eq!((after.dev, after.ino), (before.dev, before.ino));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A file deleted while a process still writes to it is shown as unlinked.
+#[test]
+fn a_file_deleted_while_open_is_unlinked() {
+    let dir = std::env::temp_dir().join(format!("vigil-unlink-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("gone.log");
+    let f = std::fs::File::create(&out).unwrap();
+    let mut child = Command::new(system32("ping.exe"))
+        .args(["-n", "30", "127.0.0.1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(f))
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    std::fs::remove_file(&out).unwrap();
+    let fds = sys::fds(pid).unwrap();
+    match fds.iter().find(|d| d.number() == 1) {
+        Some(Fd::File { unlinked, .. }) => assert!(*unlinked, "{fds:?}"),
+        other => panic!("fd 1 is {other:?}"),
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

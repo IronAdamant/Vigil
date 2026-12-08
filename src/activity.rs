@@ -50,8 +50,16 @@ pub fn min_window() -> u64 {
     MIN_WINDOW.min(sample_secs())
 }
 
+/// Whether the process writes its output (fd 1 or 2) to `path`.
+fn writes_output(pid: i32, path: &str) -> bool {
+    sys::fds(pid).is_some_and(|fds| procs::outputs(&fds).iter().any(|(p, _, _)| p == path))
+}
+
 /// Find the group's process group: the recorded one, or (for a task) the
-/// group of whoever writes its output file.
+/// group of whoever writes its output file. When that process's parent
+/// writes the same file, the parent is the task's and the child is one that
+/// left its group: pids come in no order on Windows, and a task was at
+/// times taken to be the console-less child that shared its output (8 Dec).
 pub fn resolve(g: &mut Group, snap: &Snapshot) -> bool {
     if g.pgid > 0 && !snap.group(g.pgid).is_empty() {
         return true;
@@ -60,11 +68,23 @@ pub fn resolve(g: &mut Group, snap: &Snapshot) -> bool {
         return false;
     }
     for p in snap.mine() {
-        let Some(fds) = sys::fds(p.pid) else { continue };
-        if procs::outputs(&fds)
-            .iter()
-            .any(|(path, _, _)| *path == g.output)
-        {
+        if writes_output(p.pid, &g.output) {
+            let mut p = p;
+            // At most a few steps up: a chain of parents is short.
+            for _ in 0..8 {
+                match snap.procs.get(&p.ppid) {
+                    Some(up)
+                        if up.pid > 1
+                            && up.uid == p.uid
+                            && up.start_us <= p.start_us
+                            && up.pgid != p.pgid
+                            && writes_output(up.pid, &g.output) =>
+                    {
+                        p = up;
+                    }
+                    _ => break,
+                }
+            }
             g.pgid = p.pgid;
             g.uid = p.uid;
             g.members = snap
