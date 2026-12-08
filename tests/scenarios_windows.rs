@@ -191,6 +191,17 @@ impl Env {
         c
     }
 
+    /// Spawn a shell whose group is ended on drop, also when the scenario
+    /// fails before it reaps it: a shell started without a window creates
+    /// its console, so its pid is the group (src/sys/windows.rs). A shell
+    /// left running holds the test run's output open, and `cargo test |
+    /// grep` then never ends (8 Dec).
+    fn start(&mut self, c: &mut Command) -> Child {
+        let child = c.spawn().unwrap();
+        self.pgids.push(child.id() as i32);
+        child
+    }
+
     /// Start `script` the way Claude Code starts a background Bash call,
     /// then let the PostToolUse hook register it.
     fn task(&mut self, task: &str, script: &str) -> Child {
@@ -201,13 +212,12 @@ impl Env {
     fn task_env(&mut self, task: &str, script: &str, env: &[(&str, &str)]) -> Child {
         let out = self.output_path(task);
         let f = std::fs::File::create(&out).unwrap();
-        let child = self
-            .shell(script)
-            .envs(env.iter().copied())
-            .stdout(f.try_clone().unwrap())
-            .stderr(f)
-            .spawn()
-            .unwrap();
+        let child = self.start(
+            self.shell(script)
+                .envs(env.iter().copied())
+                .stdout(f.try_clone().unwrap())
+                .stderr(f),
+        );
         let rest = format!(
             ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-{task}\",\"tool_input\":{{\"command\":{},\"description\":\"{task} fixture\",\"run_in_background\":true}},\"tool_response\":{{\"backgroundTaskId\":\"{task}\",\"backgroundOutputPath\":{}}}",
             json_str(script),
@@ -638,15 +648,16 @@ fn watch_is_silent_while_busy_then_checks_in() {
 // The scan finds a task shell by its output file when no hook registered it.
 #[test]
 fn scan_finds_unregistered_task_shells() {
-    let Some(e) = Env::new("scan") else { return };
+    let Some(mut e) = Env::new("scan") else {
+        return;
+    };
     let out = e.output_path("tscan");
     let f = std::fs::File::create(&out).unwrap();
-    let mut c = e
-        .shell(&fx("quiet"))
-        .stdout(f.try_clone().unwrap())
-        .stderr(f)
-        .spawn()
-        .unwrap();
+    let mut c = e.start(
+        e.shell(&fx("quiet"))
+            .stdout(f.try_clone().unwrap())
+            .stderr(f),
+    );
     pause(1500);
     let (code, text, _) = e.vigil(&["scan"]);
     assert_eq!(code, 0);
@@ -746,12 +757,11 @@ fn watch_rescan_stays_in_its_session() {
         .join(r"claude\project\other-session\tasks");
     std::fs::create_dir_all(&foreign_dir).unwrap();
     let f = std::fs::File::create(foreign_dir.join("tforeign.output")).unwrap();
-    let mut foreign = e
-        .shell(&fx("quiet"))
-        .stdout(f.try_clone().unwrap())
-        .stderr(f)
-        .spawn()
-        .unwrap();
+    let mut foreign = e.start(
+        e.shell(&fx("quiet"))
+            .stdout(f.try_clone().unwrap())
+            .stderr(f),
+    );
     let c = e.task("tmine", &fx("quiet"));
     e.main_waits_on(&["tmine"]);
     // Until it would be reported (a read; it marks nothing as told): three
@@ -763,10 +773,7 @@ fn watch_rescan_stays_in_its_session() {
         Group::load(&e.store(), "tforeign").is_none(),
         "another session's task was registered"
     );
-    // End the other session's shell and what it started.
-    if let Some(p) = vigil::sys::info(foreign.id() as i32) {
-        e.pgids.push(p.pgid);
-    }
+    // The other session's shell and what it started end with `e`.
     let _ = foreign.kill();
     let _ = foreign.wait();
     reap(c);
@@ -1142,7 +1149,9 @@ fn work_in_a_child_without_a_console_keeps_the_parent_busy() {
 // fallback it was (8 Dec: a call running beside a scan was listed).
 #[test]
 fn a_scan_leaves_a_foreground_call_in_flight_alone() {
-    let Some(e) = Env::new("fgscan") else { return };
+    let Some(mut e) = Env::new("fgscan") else {
+        return;
+    };
     let cmd = fx("quiet");
     let rest = format!(
         ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-fg\",\"tool_input\":{{\"command\":{}}}",
@@ -1152,12 +1161,7 @@ fn a_scan_leaves_a_foreground_call_in_flight_alone() {
     pause(1100);
     let out = e.output_path("tfg");
     let f = std::fs::File::create(&out).unwrap();
-    let mut c = e
-        .shell(&cmd)
-        .stdout(f.try_clone().unwrap())
-        .stderr(f)
-        .spawn()
-        .unwrap();
+    let mut c = e.start(e.shell(&cmd).stdout(f.try_clone().unwrap()).stderr(f));
     pause(1500);
     let (code, text, _) = e.vigil(&["scan"]);
     assert_eq!(code, 0);
