@@ -761,3 +761,179 @@ fn work_inside_a_wait_is_busy() {
     assert!(!out.contains("twspin"), "{out}");
     reap(c);
 }
+
+/// Start `prog` orphaned (its shell exits at once, so its parent is
+/// launchd) in `cwd`, in a process group of its own. Returns (pgid, pid).
+fn orphan(prog: &Path, cwd: &Path) -> (i32, i32) {
+    let o = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(r#""$0" >/dev/null 2>&1 </dev/null & echo $!"#)
+        .arg(prog)
+        .current_dir(cwd)
+        .stderr(Stdio::null())
+        .process_group(0)
+        .output()
+        .unwrap();
+    let pid: i32 = String::from_utf8_lossy(&o.stdout).trim().parse().unwrap();
+    let pgid = vigil::sys::info(pid).unwrap().pgid;
+    pause(300);
+    (pgid, pid)
+}
+
+// 8 Dec: two test servers whose worktree had been deleted ran for 12 days
+// outside every project folder; nothing could have started them again.
+// `vigil scan` registers such an orphan as unmarked wherever it runs, and
+// still leaves alone an orphan outside the projects whose program is there.
+#[test]
+fn scan_reports_an_orphan_running_a_deleted_program() {
+    let mut e = Env::new("deleted");
+    let elsewhere = e.dir.parent().unwrap().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let doomed = elsewhere.join("doomed");
+    let kept = elsewhere.join("kept");
+    std::fs::copy(bin_dir().join("stubborn"), &doomed).unwrap();
+    std::fs::copy(bin_dir().join("stubborn"), &kept).unwrap();
+    let (gone_pg, gone) = orphan(&doomed, &elsewhere);
+    let (kept_pg, _) = orphan(&kept, &elsewhere);
+    e.pgids.extend([gone_pg, kept_pg]);
+    std::fs::remove_file(&doomed).unwrap();
+    assert_eq!(vigil::procs::exe(gone), vigil::procs::Exe::Deleted);
+    let (code, text, err) = e.vigil(&["scan"]);
+    assert_eq!(code, 0, "{err}");
+    let st = e.store();
+    let found: Vec<Group> = Group::all(&st)
+        .into_iter()
+        .filter(|g| g.pgid == gone_pg || g.pgid == kept_pg)
+        .collect();
+    assert_eq!(found.len(), 1, "{text}");
+    let g = &found[0];
+    assert_eq!(g.pgid, gone_pg);
+    assert_eq!(g.class, "unmarked");
+    assert!(g.purpose.contains("deleted"), "{}", g.purpose);
+    assert!(text.contains("program deleted"), "{text}");
+    // Reported only: killing it still needs --unowned.
+    let (code, _, err) = e.vigil(&["kill", &g.id]);
+    assert_eq!(code, 1, "{err}");
+    assert!(alive(gone));
+    let (code, out, err) = e.vigil(&["kill", &g.id, "--unowned"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!alive(gone));
+}
+
+// 8 Dec: after a reinstall, a watcher and an MCP server kept running the
+// old build unnoticed. `vigil list` names each Vigil process whose program
+// was replaced or deleted since it started, and `vigil ready` counts them.
+#[test]
+fn list_names_vigil_processes_running_an_older_build() {
+    let e = Env::new("oldbuild");
+    let dir = e.dir.parent().unwrap().join("bins");
+    let (replaced, deleted, current) = (dir.join("r"), dir.join("d"), dir.join("c"));
+    let mut kids = Vec::new();
+    for d in [&replaced, &deleted, &current] {
+        std::fs::create_dir_all(d).unwrap();
+        let exe = d.join("vigil");
+        std::fs::copy(env!("CARGO_BIN_EXE_vigil"), &exe).unwrap();
+        let c = Command::new(&exe)
+            .arg("mcp")
+            .env("VIGIL_STATE_DIR", &e.state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        kids.push(c);
+    }
+    pause(300);
+    // A reinstall writes a new file and renames it over the old one.
+    let fresh = replaced.join("vigil.new");
+    std::fs::copy(env!("CARGO_BIN_EXE_vigil"), &fresh).unwrap();
+    std::fs::rename(&fresh, replaced.join("vigil")).unwrap();
+    std::fs::remove_file(deleted.join("vigil")).unwrap();
+    let pid = |i: usize| kids[i].id();
+    let (code, out, err) = e.vigil(&["list", "--json"]);
+    assert_eq!(code, 0, "{err}");
+    let v = vigil::json::parse(&out).unwrap();
+    let notes: Vec<String> = v
+        .get("notes")
+        .and_then(|n| n.as_array())
+        .unwrap()
+        .iter()
+        .filter_map(|n| n.as_str().map(str::to_string))
+        .collect();
+    let about = |p: u32| notes.iter().find(|n| n.starts_with(&format!("pid {p} ")));
+    assert!(
+        about(pid(0)).is_some_and(|n| n.contains("replaced")),
+        "{notes:?}"
+    );
+    assert!(
+        about(pid(1)).is_some_and(|n| n.contains("deleted")),
+        "{notes:?}"
+    );
+    assert!(about(pid(2)).is_none(), "{notes:?}");
+    let (_, text, _) = e.vigil(&["list"]);
+    assert!(text.contains("note: pid"), "{text}");
+    let (_, ready, _) = e.vigil(&["ready"]);
+    assert!(ready.contains("run an older build"), "{ready}");
+    for c in kids {
+        reap(c);
+    }
+}
+
+// 8 Dec: `vigil list --all` showed 100 groups that had ended up to 42 hours
+// before. It shows a day's worth and counts the rest; `--since` sets the
+// window and wins over `--all`.
+#[test]
+fn list_all_shows_a_day_of_ended_groups() {
+    use vigil::model::Activity;
+    let e = Env::new("since");
+    let st = e.store();
+    let now = vigil::store::now();
+    for (id, ago) in [("trecent", 3600), ("told", 3 * 86400)] {
+        let g = Group {
+            id: id.into(),
+            class: "task".into(),
+            kind: "shell".into(),
+            session: e.sid.clone(),
+            registered: now - ago - 60,
+            ..Group::default()
+        };
+        g.save(&st).unwrap();
+        let a = Activity {
+            id: id.into(),
+            sampled_at: now - ago,
+            gone_at: now - ago,
+            ..Activity::default()
+        };
+        a.save(&st).unwrap();
+    }
+    let ids = |args: &[&str]| -> (Vec<String>, u64) {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let (code, out, err) = e.vigil(&a);
+        assert_eq!(code, 0, "{err}");
+        let v = vigil::json::parse(&out).unwrap();
+        let ids = v
+            .get("groups")
+            .and_then(|g| g.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|g| g.get("id").and_then(|i| i.as_str()).map(str::to_string))
+            .collect();
+        let hidden = v.get("hidden_ended").and_then(|h| h.as_u64()).unwrap();
+        (ids, hidden)
+    };
+    assert_eq!(ids(&["list"]), (vec![], 0));
+    assert_eq!(ids(&["list", "--all"]), (vec!["trecent".to_string()], 1));
+    assert_eq!(
+        ids(&["list", "--since", "4d"]),
+        (vec!["told".to_string(), "trecent".to_string()], 0)
+    );
+    assert_eq!(ids(&["list", "--all", "--since", "10m"]), (vec![], 2));
+    let (_, text, _) = e.vigil(&["list", "--all"]);
+    assert!(
+        text.contains("1 group that ended more than 24h ago is not shown"),
+        "{text}"
+    );
+    let (code, _, err) = e.vigil(&["list", "--since", "soon"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("not a duration"), "{err}");
+}

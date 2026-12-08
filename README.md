@@ -98,7 +98,14 @@ starts it again. While the agent is active and no watcher runs, the hooks
 add due check-ins to its context, at most once a minute.
 
 Without hooks, `vigil scan` finds Claude Code task shells by their output
-files, and children they left behind.
+files, and children they left behind. It also reports, as `unmarked`, an
+orphaned process whose program was deleted while it ran (a test helper whose
+worktree is gone): never killed without `--unowned`.
+
+`vigil list --all` adds what ended in the last 24 hours (`--since 7d` for
+more). `vigil list` and `vigil ready` also say when a running watcher or
+MCP server is an older build than the one installed, so you know which
+session to restart after an upgrade.
 
 ## MCP
 
@@ -118,7 +125,7 @@ harness does not run them.
 ## Commands
 
 ```
-vigil list [--all] [--session ID] [--json]
+vigil list [--all | --since DURATION] [--session ID] [--json]
 vigil stale [--session ID] [--json]
 vigil show ID [--json]
 vigil watch [--session ID] [--once]

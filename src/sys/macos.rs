@@ -5,7 +5,7 @@
 //! x86_64 share the layout); `tests/sys_macos.rs` checks them against live
 //! processes.
 
-use super::{Fd, ProcInfo, Usage};
+use super::{Fd, ProcInfo, Program, Usage};
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::sync::OnceLock;
@@ -28,6 +28,7 @@ extern "C" {
         buffersize: c_int,
     ) -> c_int;
     fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
+    fn proc_pidpath(pid: c_int, buffer: *mut c_void, buffersize: u32) -> c_int;
     fn mach_timebase_info(info: *mut [u32; 2]) -> c_int;
     fn sysctl(
         name: *const c_int,
@@ -314,6 +315,54 @@ pub fn cwd(pid: i32) -> Option<String> {
     }
     let p = cstr(&b[152..152 + 1024]);
     (!p.is_empty()).then_some(p)
+}
+
+/// The program file the process runs: the file behind its first
+/// file-backed memory region (`PROC_PIDREGIONPATHINFO2` from address 0),
+/// which is the executable's text. Its device, inode and link count are the
+/// mapped file's own, so a program deleted or replaced while it runs is
+/// seen as such (checked on 8 December 2026 against copies of Vigil deleted
+/// and replaced by `mv` while they ran). The region's path must match
+/// `proc_pidpath`, or `proc_pidpath` must fail as it does for a deleted
+/// file; otherwise the region is not trusted to be the executable.
+pub fn program(pid: i32) -> Option<Program> {
+    const PROC_PIDREGIONPATHINFO2: c_int = 22;
+    // struct proc_regionwithpathinfo: proc_regioninfo (96 bytes), then one
+    // vnode_info_path (half of proc_vnodepathinfo).
+    const REGION: usize = 96;
+    const SIZE: usize = REGION + VNODEPATHINFO_SIZE / 2;
+    let mut b = vec![0u8; SIZE];
+    // SAFETY: b holds SIZE bytes, the size passed.
+    let n = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDREGIONPATHINFO2,
+            0,
+            b.as_mut_ptr().cast(),
+            SIZE as c_int,
+        )
+    };
+    if n as usize != SIZE {
+        return None;
+    }
+    // vnode_info: vinfo_stat (vst_dev u32, vst_mode u16, vst_nlink u16,
+    // vst_ino u64, ...) then the path at 152.
+    let path = cstr(&b[REGION + 152..SIZE]);
+    if path.is_empty() {
+        return None;
+    }
+    let mut p = vec![0u8; 4096];
+    // SAFETY: p holds 4096 bytes, the size passed.
+    let m = unsafe { proc_pidpath(pid, p.as_mut_ptr().cast(), p.len() as u32) };
+    if m > 0 && cstr(&p[..(m as usize).min(p.len())]) != path {
+        return None;
+    }
+    Some(Program {
+        path,
+        dev: rd_u32(&b, REGION) as u64,
+        ino: rd_u64(&b, REGION + 8),
+        links: rd_u16(&b, REGION + 6) as u32,
+    })
 }
 
 /// The process's arguments (argv). macOS shows them for any process of the

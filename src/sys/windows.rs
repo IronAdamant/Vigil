@@ -29,7 +29,7 @@
 //!
 //! There is no TERM on Windows: both signals end the process at once.
 
-use super::{Fd, ProcInfo, Usage};
+use super::{Fd, ProcInfo, Program, Usage};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::io;
@@ -654,6 +654,12 @@ fn param_string(p: &Proc, params: &[u8], at: usize, cap: usize) -> Option<String
 
 fn open_read(pid: i32) -> Option<Proc> {
     Proc::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)
+}
+
+/// Not read in this version. Windows refuses to delete a running program's
+/// file; a rename-and-replace reinstall can happen, and goes unnoticed here.
+pub fn program(_pid: i32) -> Option<Program> {
+    None
 }
 
 /// The process's current directory, without a trailing separator.

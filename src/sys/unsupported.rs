@@ -3,7 +3,7 @@
 //! turns into an error naming the platform; nothing is read as "no
 //! processes".
 
-use super::{Fd, ProcInfo, Usage};
+use super::{Fd, ProcInfo, Program, Usage};
 use std::io;
 use std::time::Duration;
 
@@ -26,6 +26,10 @@ pub fn all_pids() -> io::Result<Vec<i32>> {
 }
 
 pub fn info(_pid: i32) -> Option<ProcInfo> {
+    None
+}
+
+pub fn program(_pid: i32) -> Option<Program> {
     None
 }
 

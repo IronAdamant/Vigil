@@ -27,7 +27,8 @@ pub fn report(st: &Store) -> Value {
             format!("cannot write the state folder {}", st.root.display()),
             Value::str("set VIGIL_STATE_DIR to a writable folder"),
         ),
-        (Ok(_), true) => {
+        (Ok(snap), true) => {
+            let old = crate::ops::old_build_notes(snap).len();
             let groups = Group::all(st);
             let live = groups
                 .iter()
@@ -38,9 +39,14 @@ pub fn report(st: &Store) -> Value {
                 true,
                 "ready",
                 format!(
-                    "{live} process group{} watched, {sessions} live session{} seen by the hooks",
+                    "{live} process group{} watched, {sessions} live session{} seen by the hooks{}",
                     if live == 1 { "" } else { "s" },
-                    if sessions == 1 { "" } else { "s" }
+                    if sessions == 1 { "" } else { "s" },
+                    match old {
+                        0 => String::new(),
+                        1 => "; 1 Vigil process runs an older build (vigil list says which)".into(),
+                        n => format!("; {n} Vigil processes run an older build (vigil list says which)"),
+                    }
                 ),
                 Value::Null,
             )

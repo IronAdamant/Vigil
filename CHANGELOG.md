@@ -2,6 +2,20 @@
 
 ## 0.1.0 (unreleased)
 
+Housekeeping found on the first macOS run after the Windows work (SPEC.md
+section 17, 8 December 2026):
+
+- `vigil list --all` shows groups that ended in the last 24 hours and
+  counts the older ones; `--since DURATION` (also `since` on `vigil_list`)
+  sets the window. Records are still kept 7 days after a session ends.
+- `vigil list` and `vigil ready` name a running watcher or MCP server whose
+  program file was replaced or deleted since it started: it runs the old
+  build until restarted. Read from the file the process has mapped (device,
+  inode, link count), not file times, which copies carry over.
+- `vigil scan` registers an orphaned group whose program was deleted while
+  it ran as `unmarked`, wherever it runs: reported, never killed without
+  `--unowned`.
+
 Stale processes are said sooner (SPEC.md section 17, 8 December 2026):
 
 - An idle group nobody waits on is brought to the main agent after 5

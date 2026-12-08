@@ -165,7 +165,7 @@ The waiting agent receives nothing while it waits: no hook fires (except one `No
 
 **CLI** (one binary, `vigil`):
 
-- `vigil list [--all]`: watched groups: id, class, owner, age, idle for, state (busy / idle / cannot-arrive / kept), waiter.
+- `vigil list [--all | --since <duration>]`: watched groups: id, class, owner, age, idle for, state (busy / idle / cannot-arrive / kept), waiter. `--all` adds groups that ended in the last 24 hours, `--since` those that ended within the duration (section 17, 8 Dec).
 - `vigil stale`: only idle, cannot-arrive and leftovers, with evidence blocks.
 - `vigil show <id>`: one evidence block, full.
 - `vigil watch [--session <id>]`: section 10.
@@ -321,3 +321,9 @@ Stale processes said sooner, 8 December 2026 (sections 4, 8 and 12), the maintai
 - **The server hint** is not given when the last output says ready, listening or started. On Windows the signal is shown as "I/O", not "disk".
 - Windows: a process started after the cached process table was read is read anew (a test that asked about its own child within 250 ms of another read got nothing).
 - The macOS scenarios have not been run against these rules; the three new Windows scenarios (`an_idle_task_nobody_waits_on_is_reported`, `a_busy_task_delays_cannot_arrive_but_does_not_hide_it`, `stopping_with_an_idle_task_is_held_back_once`) have no macOS form yet.
+
+Housekeeping, 8 December 2026 (sections 11 and 14), found on the first macOS run after the Windows work: after a reinstall a watcher and an MCP server of another session kept running the old build unnoticed, `vigil list --all` listed over 100 groups that had ended up to 42 hours before, and two test servers whose worktree had been deleted had run for 12 days unseen. The maintainer asked for each to be fixed.
+
+- **`vigil list --all` shows a day** (section 11). Groups that ended (gone, or a Monitor finished or expired) show for 24 hours; older ones are counted in a note. `--since <duration>` (`since` on `vigil_list`) sets the window and wins over `--all`. Records are still kept as section 13 says.
+- **An older build is named** (section 11). `vigil list` (a note, and `notes` in JSON) and `vigil ready` (its summary) say which Vigil processes run a program file that was replaced or deleted since they started: a watcher picks up the new build at its next start, an MCP server with its session. File times cannot tell this: a copy keeps the source's modified and birth times (macOS clones them, `cargo install` included), and the status-change time moves with no new file (seen: 35 minutes after an install, no extended attributes). So the file is the one the process has mapped (section 14: macOS `PROC_PIDREGIONPATHINFO2` from address 0, cross-checked with `proc_pidpath`): its device and inode against the file at its path now, and its link count. Not read on Windows, which refuses to delete a running program's file.
+- **A deleted program is reported wherever it runs** (section 11, scan). An orphaned group with a member whose program file has no names left is registered as `unmarked` even outside every project folder: nothing can start it again, so it is a leftover by any reading. Reported only, as for every unmarked group; `--unowned` to kill.

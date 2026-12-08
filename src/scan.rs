@@ -8,6 +8,8 @@
 //! - An orphaned process group (parent launchd) running inside a project
 //!   folder where an agent session worked, not otherwise known, is
 //!   registered as `unmarked`: reported, never killed without `--unowned`.
+//!   So is one, wherever it runs, whose program was deleted from disk while
+//!   it runs.
 
 use crate::activity;
 use crate::detect;
@@ -247,7 +249,7 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
                 .unwrap_or(p)
         })
         .collect();
-    if !projects.is_empty() && session.is_none() {
+    if session.is_none() {
         for (&pgid, ps) in &groups {
             if known.contains_key(&pgid) || !snap.orphaned(pgid) || excluded(ps) {
                 continue;
@@ -263,11 +265,21 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
             if desktop_app(&command) {
                 continue;
             }
-            let Some(cwd) = sys::cwd(ps[0].pid) else {
-                continue;
-            };
-            let Some(project) = projects.iter().find(|p| crate::paths::within(&cwd, p)) else {
-                continue;
+            let cwd = sys::cwd(ps[0].pid);
+            let in_project = cwd.as_deref().and_then(|c| {
+                projects
+                    .iter()
+                    .find(|p| crate::paths::within(c, p))
+                    .cloned()
+            });
+            // A program deleted while it runs (a test's helper whose worktree
+            // was removed, 8 Dec: two such servers ran for 12 days) is
+            // reported wherever it runs: nothing can start it again.
+            let deleted = ps.iter().any(|p| procs::exe(p.pid) == procs::Exe::Deleted);
+            let project = match (in_project, deleted) {
+                (Some(p), _) => p,
+                (None, true) => cwd.unwrap_or_default(),
+                (None, false) => continue,
             };
             let first = ps.iter().map(|p| p.start_us).min().unwrap_or(0);
             let id = format!("g{pgid}-{}", first / 1_000_000);
@@ -278,8 +290,12 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
                 id,
                 class: "unmarked".into(),
                 kind: "shell".into(),
-                project: project.clone(),
-                purpose: "found by vigil scan, no owner".into(),
+                project,
+                purpose: if deleted {
+                    "found by vigil scan, no owner; its program was deleted from disk".into()
+                } else {
+                    "found by vigil scan, no owner".into()
+                },
                 command,
                 registered: now,
                 pgid,
@@ -291,9 +307,14 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
             if g.save(st).is_ok() {
                 activity::sample(st, &g, &snap, now);
                 rep.registered.push(format!(
-                    "{} (unmarked, in {}): {}",
+                    "{} (unmarked{}, in {}): {}",
                     g.id,
-                    g.project,
+                    if deleted { ", program deleted" } else { "" },
+                    if g.project.is_empty() {
+                        "?"
+                    } else {
+                        &g.project
+                    },
                     crate::evidence::cut(&g.command, 80)
                 ));
             }

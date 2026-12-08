@@ -12,8 +12,10 @@ vigil: watch the background processes agents start, and tell the main agent
 when one needs a decision. It measures and reports; the agent decides. std only.
 
 Usage:
-  vigil list [--all] [--session ID] [--json]
-                          watched groups: id, class, owner, age, idle, state, waiters
+  vigil list [--all | --since DURATION] [--session ID] [--json]
+                          watched groups: id, class, owner, age, idle, state, waiters;
+                          --all adds those that ended in the last 24h, --since
+                          those that ended within DURATION
   vigil stale [--session ID] [--json]
                           what needs a decision now, with evidence (changes nothing)
   vigil show ID [--json]  the full evidence block for one group
@@ -37,7 +39,7 @@ Usage:
   vigil mcp               run the stdio MCP server (same as vigil-mcp)
   vigil help | --version
 
-DURATION is 90s, 20m, 1h30m or plain seconds. WHO defaults to main inside
+DURATION is 90s, 20m, 1h30m, 7d or plain seconds. WHO defaults to main inside
 Claude Code, user elsewhere. State lives in $VIGIL_STATE_DIR, else
 $XDG_STATE_HOME/vigil, else ~/.local/state/vigil (Windows: %LOCALAPPDATA%\\vigil).
 
@@ -143,9 +145,14 @@ fn run(cmd: &str, rest: &[String]) -> Result<i32, String> {
     let st = Store::open();
     match cmd {
         "list" => {
-            let a = parse(rest, &["--session"], &["--all", "--json"])?;
-            want(&a, 0, "list [--all] [--session ID] [--json]")?;
-            print(&a, ops::list(&st, a.on("--all"), a.val("--session"))?);
+            let a = parse(rest, &["--session", "--since"], &["--all", "--json"])?;
+            want(
+                &a,
+                0,
+                "list [--all | --since DURATION] [--session ID] [--json]",
+            )?;
+            let ended = ops::ended_choice(a.on("--all"), a.val("--since"))?;
+            print(&a, ops::list(&st, ended, a.val("--session"))?);
             Ok(OK)
         }
         "stale" => {

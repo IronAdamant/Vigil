@@ -248,6 +248,79 @@ fn holders_where(snap: &Snapshot, want: impl Fn(&str) -> bool) -> Vec<(i32, bool
     v
 }
 
+/// Whether a process still runs the program file now at its path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exe {
+    Current,
+    /// Another file has its name now (a reinstall).
+    Replaced,
+    /// Its file was deleted and nothing has its name.
+    Deleted,
+    /// Not known: the process is gone, or the platform does not say.
+    Unknown,
+}
+
+pub fn exe(pid: i32) -> Exe {
+    let Some(p) = sys::program(pid) else {
+        return Exe::Unknown;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(&p.path) {
+            Ok(m) if (m.dev(), m.ino()) == (p.dev, p.ino) => Exe::Current,
+            Ok(_) => Exe::Replaced,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && p.links == 0 => Exe::Deleted,
+            Err(_) => Exe::Unknown,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = p;
+        Exe::Unknown
+    }
+}
+
+/// A running Vigil process (a watcher or an MCP server) whose program file
+/// was replaced or deleted since it started: it keeps the build it started
+/// with until it is restarted, while hooks already run the new one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OldBuild {
+    pub pid: i32,
+    pub command: String,
+    /// Seconds since the process started.
+    pub running_secs: u64,
+    /// `Exe::Replaced` or `Exe::Deleted`.
+    pub exe: Exe,
+}
+
+/// Vigil processes of this user running an older build than the one now
+/// on disk. This process is left out.
+pub fn old_builds(snap: &Snapshot, now_us: u64) -> Vec<OldBuild> {
+    let me = std::process::id() as i32;
+    let mut v: Vec<OldBuild> = snap
+        .mine()
+        .filter(|p| p.pid != me && (p.comm == "vigil" || p.comm == "vigil-mcp"))
+        .filter_map(|p| {
+            let e = exe(p.pid);
+            if !matches!(e, Exe::Replaced | Exe::Deleted) {
+                return None;
+            }
+            let command = sys::argv(p.pid)
+                .map(|a| a.join(" "))
+                .unwrap_or_else(|| p.comm.clone());
+            Some(OldBuild {
+                pid: p.pid,
+                command,
+                running_secs: now_us.saturating_sub(p.start_us) / 1_000_000,
+                exe: e,
+            })
+        })
+        .collect();
+    v.sort_by_key(|o| o.pid);
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

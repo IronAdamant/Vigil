@@ -86,5 +86,19 @@ impl Fd {
     }
 }
 
+/// The program file a process runs, as the kernel holds it: the file
+/// itself, not whatever has its name now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Program {
+    /// The name it had when the process started (kept after a delete or a
+    /// replace).
+    pub path: String,
+    pub dev: u64,
+    pub ino: u64,
+    /// Names the file has left: 0 once it was deleted, or replaced by a
+    /// rename over it (a reinstall).
+    pub links: u32,
+}
+
 pub const SIGTERM: i32 = 15;
 pub const SIGKILL: i32 = 9;

@@ -35,7 +35,14 @@ const SESSION: Param = Param {
 const ALL: Param = Param {
     name: "all",
     kind: "boolean",
-    description: "Also list groups that are gone or finished. Default false.",
+    description:
+        "Also list groups that ended (gone or finished) in the last 24 hours. Default false.",
+    required: false,
+};
+const SINCE: Param = Param {
+    name: "since",
+    kind: "string",
+    description: "Also list groups that ended within this long (2h, 7d); overrides all.",
     required: false,
 };
 const DURATION: Param = Param {
@@ -74,7 +81,7 @@ pub static TOOLS: &[Tool] = &[
     Tool {
         name: "vigil_list",
         description: "List the watched process groups: id, class, owner, age, idle time, state (busy, idle, cannot-arrive, server, kept, snoozed) and who waits on each.",
-        params: &[SESSION, ALL],
+        params: &[SESSION, ALL, SINCE],
         run: run_list,
     },
     Tool {
@@ -212,11 +219,8 @@ fn json(a: Result<Answer, String>) -> Result<Value, String> {
 }
 
 fn run_list(args: &Value) -> Result<Value, String> {
-    json(ops::list(
-        &Store::open(),
-        flag(args, "all"),
-        text(args, "session"),
-    ))
+    let ended = ops::ended_choice(flag(args, "all"), text(args, "since"))?;
+    json(ops::list(&Store::open(), ended, text(args, "session")))
 }
 
 fn run_stale(args: &Value) -> Result<Value, String> {

@@ -94,22 +94,78 @@ fn in_scope(g: &Group, session: Option<&str>) -> bool {
     session.is_none_or(|s| s == g.session)
 }
 
-/// `vigil list [--all] [--session <id>]`.
-pub fn list(st: &Store, all: bool, session: Option<&str>) -> Result<Answer, String> {
+/// How far back `vigil list --all` shows groups that ended, unless
+/// `--since` says otherwise. Their records are kept longer (section 13).
+pub const ENDED_WINDOW_SECS: u64 = 24 * 3600;
+
+/// Which ended groups `vigil list` shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// None (the default).
+    Hidden,
+    /// Those that ended within this many seconds (`--all` is
+    /// `ENDED_WINDOW_SECS`, `--since` sets it).
+    Within(u64),
+}
+
+/// When a group ended, if it has: the moment it was seen gone, or for a
+/// Monitor when it finished or expired.
+fn ended_at(g: &Group, a: &Activity, now: u64) -> Option<u64> {
+    if g.kind == "monitor" {
+        if !g.finished.is_empty() {
+            return Some(g.finished_at.max(1));
+        }
+        return (g.expires > 0 && now >= g.expires).then_some(g.expires);
+    }
+    (a.gone_at > 0).then_some(a.gone_at)
+}
+
+/// A note for each Vigil process that runs an older build than the one on
+/// disk (`vigil list`, `vigil ready`).
+pub fn old_build_notes(snap: &Snapshot) -> Vec<String> {
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    crate::procs::old_builds(snap, now_us)
+        .into_iter()
+        .map(|o| {
+            let when = if o.exe == crate::procs::Exe::Deleted {
+                "its program file has since been deleted"
+            } else {
+                "its program file has since been replaced (a reinstall)"
+            };
+            format!(
+                "pid {} ({}) runs an older Vigil build: it started {} ago and {when}. A watcher picks up the new build when it is started again; an MCP server when the Claude Code session that runs it restarts.",
+                o.pid,
+                evidence::cut(&o.command, 60),
+                fmt_duration(o.running_secs),
+            )
+        })
+        .collect()
+}
+
+/// `vigil list [--all | --since <duration>] [--session <id>]`.
+pub fn list(st: &Store, ended: Ended, session: Option<&str>) -> Result<Answer, String> {
     let now = store::now();
     let snap = sample(st, now)?;
     let mut rows = Vec::new();
     let mut lines = Vec::new();
+    let mut hidden = 0usize;
     let mut groups = Group::all(st);
     groups.sort_by_key(|g| g.registered);
     for g in groups.into_iter().filter(|g| in_scope(g, session)) {
         let a = Activity::load(st, &g.id);
         let d = Decision::load(st, &g.id);
-        let gone = a.gone_at > 0
-            || (g.kind == "monitor"
-                && (!g.finished.is_empty() || (g.expires > 0 && now >= g.expires)));
-        if gone && !all {
-            continue;
+        if let Some(at) = ended_at(&g, &a, now) {
+            match ended {
+                Ended::Hidden => continue,
+                Ended::Within(w) if now.saturating_sub(at) > w => {
+                    hidden += 1;
+                    continue;
+                }
+                Ended::Within(_) => {}
+            }
         }
         let st_text = state(st, &g, &a, &d, &snap, now);
         let waiters = detect::waiters_of(st, &g);
@@ -151,7 +207,19 @@ pub fn list(st: &Store, all: bool, session: Option<&str>) -> Result<Answer, Stri
             ("expect_secs", Value::uint(d.expect_secs)),
         ]));
     }
-    let text = if lines.is_empty() {
+    let mut notes = Vec::new();
+    if let (Ended::Within(w), true) = (ended, hidden > 0) {
+        notes.push(format!(
+            "{hidden} group{} that ended more than {} ago {} not shown; --since with a longer time shows {} (records are kept {} after their session ends).",
+            if hidden == 1 { "" } else { "s" },
+            fmt_duration(w),
+            if hidden == 1 { "is" } else { "are" },
+            if hidden == 1 { "it" } else { "them" },
+            fmt_duration(crate::watch::KEEP_RECORDS_SECS),
+        ));
+    }
+    notes.extend(old_build_notes(&snap));
+    let mut text = if lines.is_empty() {
         "vigil: nothing watched.\n".to_string()
     } else {
         let mut t = format!(
@@ -164,10 +232,28 @@ pub fn list(st: &Store, all: bool, session: Option<&str>) -> Result<Answer, Stri
         }
         t
     };
+    for n in &notes {
+        text.push_str(&format!("note: {n}\n"));
+    }
     Ok(Answer {
         text,
-        json: Value::obj(vec![("groups", Value::Array(rows))]),
+        json: Value::obj(vec![
+            ("groups", Value::Array(rows)),
+            ("hidden_ended", Value::uint(hidden as u64)),
+            ("notes", str_array(&notes)),
+        ]),
     })
+}
+
+/// The `Ended` a caller asked for: `since` (a duration) wins over `all`.
+pub fn ended_choice(all: bool, since: Option<&str>) -> Result<Ended, String> {
+    match since {
+        Some(t) => parse_duration(t)
+            .map(Ended::Within)
+            .ok_or_else(|| format!("vigil: not a duration: {t:?} (90s, 20m, 1h30m, 7d)")),
+        None if all => Ok(Ended::Within(ENDED_WINDOW_SECS)),
+        None => Ok(Ended::Hidden),
+    }
 }
 
 fn finding_value(f: &Finding, now: u64) -> Value {

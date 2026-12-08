@@ -119,3 +119,33 @@ fn usage_counts_cpu_and_kqueue_sees_exit() {
     assert!(t.elapsed() < Duration::from_secs(3));
     drop(child);
 }
+
+#[test]
+fn program_is_the_mapped_file_even_once_deleted() {
+    let dir = std::env::temp_dir().join(format!("vigil-exe-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    let prog = dir.join("vigil-copy");
+    std::fs::copy(env!("CARGO_BIN_EXE_vigil"), &prog).unwrap();
+    let mut child = Command::new(&prog)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id() as i32;
+    std::thread::sleep(Duration::from_millis(200));
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(&prog).unwrap();
+    let p = sys::program(pid).unwrap();
+    assert_eq!(std::path::Path::new(&p.path), prog.as_path());
+    assert_eq!((p.dev, p.ino, p.links), (m.dev(), m.ino(), 1));
+    std::fs::remove_file(&prog).unwrap();
+    let p = sys::program(pid).unwrap();
+    assert_eq!((p.ino, p.links), (m.ino(), 0));
+    assert_eq!(std::path::Path::new(&p.path), prog.as_path());
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert_eq!(sys::program(pid), None);
+    std::fs::remove_dir_all(&dir).ok();
+}
