@@ -283,6 +283,18 @@ fn alive(pid: i32) -> bool {
     vigil::sys::info(pid).is_some_and(|p| !p.zombie)
 }
 
+/// Whether this Mac shows the environment of a shell it ships. Most hide
+/// it, which the variable scenarios are about; GitHub's macOS runners show
+/// it (8 Dec), and there the shell's own value is read, as on Windows, so
+/// those scenarios have nothing to test and say so.
+fn shell_shows_env(pid: i32) -> bool {
+    let shown = vigil::sys::env_var(pid, "PATH").is_some();
+    if shown {
+        eprintln!("skipped: this Mac shows the shell's environment");
+    }
+    shown
+}
+
 fn reap(mut c: Child) {
     let _ = c.kill();
     let _ = c.wait();
@@ -1176,7 +1188,10 @@ fn a_wait_on_a_file_named_with_a_variable_is_judged() {
         &[("VIGIL_T_LOGS", &logs)],
     );
     // What this case is about: the shell itself does not show it.
-    assert_eq!(vigil::sys::env_var(shell, "VIGIL_T_LOGS"), None);
+    if shell_shows_env(shell) {
+        reap(launcher);
+        return;
+    }
     e.main_waits_on(&["tvar"]);
     let out = e.stale_until(40, |o| o.contains("cannot-arrive"));
     assert!(out.contains("tvar"), "{out}");
@@ -1195,11 +1210,15 @@ fn a_wait_on_a_file_named_with_a_variable_is_judged() {
 fn a_borrowed_variable_naming_no_file_is_not_judged() {
     let mut e = Env::new("varmiss");
     let logs = e.dir.join("nowhere").display().to_string();
-    let (launcher, _) = e.task_under_launcher(
+    let (launcher, shell) = e.task_under_launcher(
         "tmiss",
         "until grep -qs 'ALL DONE' \"$VIGIL_T_LOGS/never.log\"; do sleep 1; done",
         &[("VIGIL_T_LOGS", &logs)],
     );
+    if shell_shows_env(shell) {
+        reap(launcher);
+        return;
+    }
     e.main_waits_on(&["tmiss"]);
     let out = e.stale_until(40, |o| o.contains("waited-on-and-idle"));
     assert!(out.contains("tmiss"), "{out}");
@@ -1222,6 +1241,10 @@ fn a_variable_no_environment_has_is_not_judged() {
         "until grep -q 'ALL DONE' \"$VIGIL_T_LOGS/never.log\"; do sleep 1; done",
         &[("VIGIL_T_LOGS", "logs")],
     );
+    if shell_shows_env(w.id() as i32) {
+        reap(w);
+        return;
+    }
     e.main_waits_on(&["tnone"]);
     let out = e.stale_until(40, |o| o.contains("waited-on-and-idle"));
     assert!(out.contains("tnone"), "{out}");
