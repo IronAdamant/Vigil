@@ -2,6 +2,50 @@
 
 [![CI](https://github.com/IronAdamant/Vigil/actions/workflows/ci.yml/badge.svg)](https://github.com/IronAdamant/Vigil/actions/workflows/ci.yml)
 
+## In plain words
+
+AI coding assistants, such as Claude Code, often start jobs that run in the
+background: running the tests, starting a website to try it out, or waiting
+for a file to appear. Then they wait to be told the job is finished.
+
+Sometimes that never happens. The job got stuck, or it ended without saying
+so, and the assistant keeps waiting. Nothing tells it something is wrong, so
+it can sit there for minutes or hours, and you come back to find no progress.
+
+Vigil is a watchman for those jobs. It quietly checks on each one every 30
+seconds:
+
+- **Is it still working?** Is it writing output, using the processor,
+  reading or writing files, or talking over the network? If so, Vigil says
+  nothing.
+- **Has it stopped doing anything while the assistant waits on it?** Then
+  Vigil tells the assistant, and shows what it saw.
+- **Is the assistant waiting for something that can never arrive?** For
+  example, a line in a file that nothing is writing any more. Vigil says so.
+- **Was something left running after the work moved on?** Vigil points it
+  out, so it does not sit there using up your computer.
+
+Vigil reports; the assistant decides: wait longer, keep it, check again
+later, or stop it. Vigil only stops a job when asked to. Before it does, it
+double-checks it has the right one, writes a note saying so, and confirms
+afterwards that it has gone. It never touches the assistant itself or anyone
+else's programs.
+
+There is one exception, for when nobody is left to ask: an hour after a
+session has ended, whatever it left running is cleaned up, unless someone
+marked it to keep.
+
+- **Works on:** macOS and Windows.
+- **Cost:** free and open source, under the MIT licence.
+- **Needs:** Rust, to build it. It is one small program with nothing else
+  to install.
+
+Setting it up takes a few commands; see [Install](#install) and
+[Claude Code hooks](#claude-code-hooks) below. Everything after this point
+is the technical detail.
+
+## Technical details
+
 Vigil watches the background processes coding agents start, notices when one
 has gone idle or when an agent waits on something that cannot arrive, and
 tells the main agent, with evidence. The agent decides; Vigil carries out the
