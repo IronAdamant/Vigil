@@ -194,10 +194,16 @@ impl Env {
     /// Start `script` the way Claude Code starts a background Bash call,
     /// then let the PostToolUse hook register it.
     fn task(&mut self, task: &str, script: &str) -> Child {
+        self.task_env(task, script, &[])
+    }
+
+    /// `task`, with variables in the task's environment.
+    fn task_env(&mut self, task: &str, script: &str, env: &[(&str, &str)]) -> Child {
         let out = self.output_path(task);
         let f = std::fs::File::create(&out).unwrap();
         let child = self
             .shell(script)
+            .envs(env.iter().copied())
             .stdout(f.try_clone().unwrap())
             .stderr(f)
             .spawn()
@@ -748,7 +754,9 @@ fn watch_rescan_stays_in_its_session() {
         .unwrap();
     let c = e.task("tmine", &fx("quiet"));
     e.main_waits_on(&["tmine"]);
-    e.samples(3);
+    // Until it would be reported (a read; it marks nothing as told): three
+    // samples were not always enough on a loaded machine (8 Dec).
+    e.stale_until(40, |o| o.contains("tmine"));
     let (_, out, _) = e.vigil(&["watch", "--session", &e.sid.clone(), "--once"]);
     assert!(out.contains("tmine"), "{out}");
     assert!(
@@ -773,7 +781,9 @@ fn a_check_in_is_delivered_once_across_channels() {
     let c = e.task("tonce", &fx("quiet"));
     e.main_waits_on(&["tonce"]);
     e.vigil(&["expect", "tonce", "1"]);
-    e.samples(3);
+    // Until it would be reported (a read; it marks nothing as told): three
+    // samples were not always enough on a loaded machine (8 Dec).
+    e.stale_until(40, |o| o.contains("past the 1s you expected"));
     let (_, out, _) = e.vigil(&["watch", "--session", &e.sid.clone(), "--once"]);
     assert!(out.contains("past the 1s you expected"), "{out}");
     e.store()
@@ -1117,6 +1127,115 @@ fn work_in_a_child_without_a_console_keeps_the_parent_busy() {
         if g.session == e.sid && g.pgid > 4 {
             e.pgids.push(g.pgid);
         }
+        // The child has its task's owner, not none.
+        if g.session == e.sid && g.class == "detached" {
+            assert_eq!(g.agent, "main", "{g:?}");
+            assert!(g.purpose.contains("a child of tparent"), "{g:?}");
+        }
     }
     reap(c);
+}
+
+// A foreground call's output is a task file too. While such a call of the
+// session is in flight, an unknown task file whose processes started during
+// it is that call, not a task; once the call has returned, the scan is the
+// fallback it was (8 Dec: a call running beside a scan was listed).
+#[test]
+fn a_scan_leaves_a_foreground_call_in_flight_alone() {
+    let Some(e) = Env::new("fgscan") else { return };
+    let cmd = fx("quiet");
+    let rest = format!(
+        ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-fg\",\"tool_input\":{{\"command\":{}}}",
+        json_str(&cmd)
+    );
+    e.hook("pre-tool", &e.base_json("PreToolUse", &rest));
+    pause(1100);
+    let out = e.output_path("tfg");
+    let f = std::fs::File::create(&out).unwrap();
+    let mut c = e
+        .shell(&cmd)
+        .stdout(f.try_clone().unwrap())
+        .stderr(f)
+        .spawn()
+        .unwrap();
+    pause(1500);
+    let (code, text, _) = e.vigil(&["scan"]);
+    assert_eq!(code, 0);
+    assert!(!text.contains("tfg"), "{text}");
+    assert!(Group::load(&e.store(), "tfg").is_none());
+    // The call returns (here: its hook says so); what is still there and
+    // unregistered is found again.
+    let post = format!("{rest},\"tool_response\":{{\"stdout\":\"\"}}");
+    e.hook("post-tool", &e.base_json("PostToolUse", &post));
+    let (_, text, _) = e.vigil(&["scan"]);
+    assert!(text.contains("tfg (task, session sess-fgs"), "{text}");
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+// A variable in a wait's file name is read from the waiting shell's
+// environment (8 Dec: `"$TEMP/out.log"` was only ever reported as idle).
+#[test]
+fn a_wait_on_a_file_named_with_a_variable_is_judged() {
+    let Some(mut e) = Env::new("varwait") else {
+        return;
+    };
+    let logs = e.dir.join("var logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let logs = logs.display().to_string();
+    let w = e.task_env(
+        "tvar",
+        "until grep -q 'ALL DONE' \"$VIGIL_T_LOGS/never.log\"; do sleep 1; done",
+        &[("VIGIL_T_LOGS", &logs)],
+    );
+    e.main_waits_on(&["tvar"]);
+    let out = e.stale_until(40, |o| o.contains("cannot-arrive"));
+    assert!(out.contains("tvar"), "{out}");
+    assert!(
+        out.contains(r"var logs\never.log open for writing"),
+        "{out}"
+    );
+    reap(w);
+}
+
+// A session id that could not name a session is an error.
+#[test]
+fn a_malformed_session_id_is_an_error() {
+    let Some(e) = Env::new("badsid") else { return };
+    for args in [["list", "--session", "../x"], ["stale", "--session", "a b"]] {
+        let (code, out, err) = e.vigil(&args);
+        assert_ne!(code, 0, "{args:?}: {out}");
+        assert!(err.contains("not a session id"), "{args:?}: {err}");
+    }
+}
+
+// A wait the watcher reported as one that cannot complete is not reported
+// again by a hook as merely idle (a hook judges without a process snapshot).
+#[test]
+fn a_wait_told_as_cannot_arrive_is_not_told_again_as_idle() {
+    let Some(mut e) = Env::new("cannotonce") else {
+        return;
+    };
+    // A wait that does not poll, so it reads idle at the tests' period.
+    std::fs::create_dir_all(e.dir.join("logs")).unwrap();
+    std::fs::write(
+        e.dir.join("logs").join("none.log"),
+        "started
+",
+    )
+    .unwrap();
+    let w = e.task("tdead", "tail -n0 -F logs/none.log | grep -q 'ALL DONE'");
+    e.main_waits_on(&["tdead"]);
+    e.stale_until(40, |o| o.contains("cannot-arrive"));
+    let (_, out, _) = e.vigil(&["watch", "--session", &e.sid.clone(), "--once"]);
+    assert!(out.contains("cannot-arrive"), "{out}");
+    e.store()
+        .remove("throttle", &format!("hookcheck-{}", e.sid));
+    let prompt = ",\"prompt\":\"<task-notification><task-id>bwatch</task-id><status>completed</status></task-notification>\"";
+    let ctx = e.hook("prompt-submit", &e.base_json("UserPromptSubmit", prompt));
+    assert!(!ctx.contains("tdead"), "told again: {ctx}");
+    let rest = ",\"background_tasks\":[{\"id\":\"tdead\",\"status\":\"running\"}]";
+    let stop = e.hook("stop", &e.base_json("Stop", rest));
+    assert!(!stop.contains("waited-on-and-idle"), "told again: {stop}");
+    reap(w);
 }

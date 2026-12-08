@@ -90,6 +90,15 @@ fn state(st: &Store, g: &Group, a: &Activity, d: &Decision, snap: &Snapshot, now
     s
 }
 
+/// A session id that could not name a session is an error, not an empty
+/// answer (8 Dec: `vigil list --session ../x` said "nothing watched").
+fn session_id(session: Option<&str>) -> Result<(), String> {
+    match session {
+        Some(s) if !store::safe_name(s) => Err(format!("vigil: not a session id: {s:?}")),
+        _ => Ok(()),
+    }
+}
+
 fn in_scope(g: &Group, session: Option<&str>) -> bool {
     session.is_none_or(|s| s == g.session)
 }
@@ -147,6 +156,7 @@ pub fn old_build_notes(snap: &Snapshot) -> Vec<String> {
 
 /// `vigil list [--all | --since <duration>] [--session <id>]`.
 pub fn list(st: &Store, ended: Ended, session: Option<&str>) -> Result<Answer, String> {
+    session_id(session)?;
     let now = store::now();
     let snap = sample(st, now)?;
     let mut rows = Vec::new();
@@ -328,6 +338,7 @@ fn idle_rest(st: &Store, session: Option<&str>, have: &[Finding], now: u64) -> V
 /// `vigil stale [--session <id>]`: idle, cannot-arrive and leftovers, with
 /// evidence. A read: marks nothing as told.
 pub fn stale(st: &Store, session: Option<&str>) -> Result<Answer, String> {
+    session_id(session)?;
     let now = store::now();
     let snap = sample(st, now)?;
     let scope = Scope {

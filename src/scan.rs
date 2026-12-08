@@ -185,6 +185,18 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
         let (command, hash) = command_of(leader, ps);
         let cwd = sys::cwd(ps[0].pid).unwrap_or_default();
         let existing = Group::load(st, &tp.task);
+        // A foreground call's output is a task file too (Windows). Where
+        // the hooks work, a background task is registered by its own hook
+        // as it starts, so an unknown task file whose processes started
+        // during a foreground call of its session that is still in flight
+        // is that call, not a task (8 Dec: a call running beside the scan
+        // was listed for a few seconds). What started before the call is
+        // still found, so a session whose hooks cannot register tasks
+        // keeps this scan as its fallback.
+        let began = ps.iter().map(|p| p.start_us).min().unwrap_or(0) / 1_000_000;
+        if existing.is_none() && crate::hook::foreground_in_flight(st, &tp.session, began, now) {
+            continue;
+        }
         let (id, class) = match &existing {
             None => (tp.task.clone(), "task"),
             Some(g) if g.pgid == 0 => (tp.task.clone(), "task"),
@@ -196,6 +208,9 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
         if class == "detached" && Group::load(st, &id).is_some() {
             continue;
         }
+        // A group that writes a known task's output is that task's child:
+        // it has the task's owner, not none (8 Dec: listed as "unknown").
+        let parent = existing.clone().filter(|_| class == "detached");
         let mut g = match existing.filter(|g| g.pgid == 0 && class == "task") {
             Some(g) => g,
             None => Group {
@@ -203,8 +218,16 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
                 class: class.into(),
                 kind: "shell".into(),
                 session: tp.session.clone(),
+                agent: parent.as_ref().map(|t| t.agent.clone()).unwrap_or_default(),
+                agent_type: parent
+                    .as_ref()
+                    .map(|t| t.agent_type.clone())
+                    .unwrap_or_default(),
                 project: cwd,
-                purpose: "found by vigil scan".into(),
+                purpose: match &parent {
+                    Some(t) => format!("found by vigil scan, a child of {}", t.id),
+                    None => "found by vigil scan".into(),
+                },
                 command,
                 output: path.clone(),
                 registered: now,

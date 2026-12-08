@@ -438,10 +438,66 @@ pub fn file_wait(cmd: &str) -> Option<FileWait> {
 
 /// `file_wait` for a command run in the folder `cwd`.
 pub fn file_wait_at(cmd: &str, cwd: &str) -> Option<FileWait> {
-    layers(cmd, cwd).iter().find_map(|c| file_wait_flat(c))
+    layers(cmd, cwd)
+        .iter()
+        .find_map(|c| file_wait_flat(c, None))
 }
 
-fn file_wait_flat(cmd: &str) -> Option<FileWait> {
+/// Looks a variable up in the environment of the process that waits.
+pub type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// `file_wait_at`, with `$NAME` and `${NAME}` in a grep wait's file names
+/// read from `env` (8 Dec: `until grep -q X "$TEMP/out.log"` was never
+/// judged, only reported as idle). A name the command itself sets or
+/// mentions as a word, or one `env` does not have, leaves the wait unjudged
+/// as before.
+pub fn file_wait_env(cmd: &str, cwd: &str, env: Env) -> Option<FileWait> {
+    layers(cmd, cwd)
+        .iter()
+        .find_map(|c| file_wait_flat(c, Some(env)))
+}
+
+/// `word` with its `$NAME` and `${NAME}` replaced from `env`, or `None`
+/// when it holds anything else after a `$` (`$(...)`, `$1`, `${X:-y}`), a
+/// name the command sets or uses as a word, or a name `env` lacks.
+pub fn expand_vars(word: &str, cmd: &str, env: Env) -> Option<String> {
+    let words = tokens(cmd);
+    let mut out = String::new();
+    let mut chars = word.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '$' {
+            out.push(c);
+            continue;
+        }
+        let braced = chars.peek() == Some(&'{');
+        if braced {
+            chars.next();
+        }
+        let mut name = String::new();
+        while let Some(&n) = chars.peek() {
+            if n.is_ascii_alphanumeric() || n == '_' {
+                name.push(n);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        if braced && chars.next() != Some('}') {
+            return None;
+        }
+        if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+            return None;
+        }
+        let set = format!("{name}=");
+        if words.iter().any(|w| *w == name || w.starts_with(&set)) {
+            return None;
+        }
+        out.push_str(&env(&name)?);
+    }
+    Some(out)
+}
+
+fn file_wait_flat(cmd: &str, env: Option<Env>) -> Option<FileWait> {
     let t = tokens(cmd);
     if !is_wait_flat(cmd) {
         return None;
@@ -492,10 +548,21 @@ fn file_wait_flat(cmd: &str) -> Option<FileWait> {
             }
         }
         let pattern = pattern?;
-        if files.is_empty() || files.iter().any(|f| f.contains('$') || f.contains('*')) {
+        if files.is_empty() || files.iter().any(|f| f.contains('*')) {
             return None;
         }
-        return Some(FileWait { pattern, files });
+        let mut named = Vec::new();
+        for f in files {
+            if f.contains('$') {
+                named.push(expand_vars(&f, cmd, env?)?);
+            } else {
+                named.push(f);
+            }
+        }
+        return Some(FileWait {
+            pattern,
+            files: named,
+        });
     }
     // `until [ -f path ]` / `until test -f path`.
     for (i, w) in t.iter().enumerate() {
@@ -730,6 +797,34 @@ mod tests {
         );
         assert_eq!(file_wait("until ! grep -q x f; do sleep 1; done"), None);
         assert_eq!(file_wait("until grep -q x $L; do sleep 1; done"), None);
+        // With the waiting process's environment, a variable is read.
+        let env = |n: &str| match n {
+            "TEMP" => Some("/tmp/t".to_string()),
+            "L" => Some("/var/l.log".to_string()),
+            _ => None,
+        };
+        let files = |cmd: &str| file_wait_env(cmd, "", &env).map(|w| w.files);
+        assert_eq!(
+            files("until grep -q x \"$TEMP/a b.log\"; do sleep 1; done"),
+            Some(vec!["/tmp/t/a b.log".to_string()])
+        );
+        assert_eq!(
+            files("until grep -q x ${TEMP}/o.log; do sleep 1; done"),
+            Some(vec!["/tmp/t/o.log".to_string()])
+        );
+        // Not in the environment, set by the command, or not a plain name.
+        assert_eq!(files("until grep -q x $NOPE/o.log; do sleep 1; done"), None);
+        assert_eq!(files("L=/x; until grep -q x $L; do sleep 1; done"), None);
+        assert_eq!(
+            files("for L in a b; do until grep -q x $L; do sleep 1; done; done"),
+            None
+        );
+        assert_eq!(files("until grep -q x $(cat f); do sleep 1; done"), None);
+        assert_eq!(
+            files("until grep -q x ${TEMP:-/x}/o; do sleep 1; done"),
+            None
+        );
+        assert_eq!(files("until grep -q x $1; do sleep 1; done"), None);
     }
 
     #[test]

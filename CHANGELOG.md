@@ -25,6 +25,13 @@ section 17, 8 December 2026):
   one now at the name it was started under.
 - Windows tests for busy by proxy (a child with no console doing the
   work) and for a file deleted while a process writes to it.
+- A wait on a file named with a variable (`"$TEMP/out.log"`) is judged:
+  the variable is read from the waiting shell's environment.
+- `vigil scan` leaves a foreground call in flight alone, and a child it
+  finds through a task's output file has that task's owner.
+- `vigil list` and `vigil stale` reject a malformed session id.
+- A wait reported as one that cannot complete is not reported again as
+  idle by a hook a moment later.
 - `vigil scan` on Windows no longer registers a process caught in its
   first moment (it once took the `head` of its own pipeline for a task).
 - A task whose output is also written by a child that left its group is

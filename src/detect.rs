@@ -242,7 +242,15 @@ pub fn cannot_arrive_for(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Op
     {
         return None;
     }
-    let why = cannot_arrive(&g.command, &g.project, snap, g.registered, now)?;
+    // Variables in the wait's file names are read from a member of the
+    // group: the shell that waits inherited them.
+    let env = |name: &str| {
+        g.members
+            .iter()
+            .find_map(|m| crate::sys::env_var(m.pid, name))
+            .filter(|v| !v.is_empty())
+    };
+    let why = cannot_arrive(&g.command, &g.project, snap, g.registered, now, Some(&env))?;
     Some(if busy {
         format!("{why}; another task of this session is busy and may still be its producer: check that one first")
     } else {
@@ -258,9 +266,13 @@ pub fn cannot_arrive(
     snap: &Snapshot,
     since: u64,
     now: u64,
+    env: Option<shell::Env>,
 ) -> Option<String> {
     let still = 2 * activity::sample_secs();
-    let fw = shell::file_wait_at(cmd, cwd)?;
+    let fw = match env {
+        Some(env) => shell::file_wait_env(cmd, cwd, env)?,
+        None => shell::file_wait_at(cmd, cwd)?,
+    };
     if !fw.pattern.is_empty() && !shell::literal(&fw.pattern) {
         return None;
     }
@@ -493,6 +505,13 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         }
         if a.idle_samples == 0 {
             continue; // busy: quiet
+        }
+        // Told that it cannot complete: saying it is idle adds nothing. A
+        // hook judges without a process snapshot, so it does not see the
+        // wait as one that cannot complete and gave the weaker finding a
+        // moment after the watcher gave the stronger (8 Dec).
+        if !scope.include_told && told(st, &format!("cannot@{}", g.id)) {
+            continue;
         }
 
         let running = now.saturating_sub(g.registered);

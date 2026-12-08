@@ -321,6 +321,26 @@ fn pid_mark() -> u64 {
     }
 }
 
+/// Whether a foreground shell call of the session began at or before
+/// `started` (seconds) and has not yet returned, by the records the
+/// pre-tool hook leaves (`calls/` for a plain call, `pending/` for one that
+/// reads as detaching). What started before every such call is not theirs.
+pub fn foreground_in_flight(st: &Store, sid: &str, started: u64, now: u64) -> bool {
+    let prefix = format!("{sid}-");
+    let fresh = |dir: &str, foreground_only: bool| {
+        st.list(dir).into_iter().any(|name| {
+            name.starts_with(&prefix)
+                && st.read(dir, &name).is_some_and(|r| {
+                    let at = u(&r, "at");
+                    now.saturating_sub(at) <= PENDING_SECS
+                        && at <= started.saturating_add(1)
+                        && !(foreground_only && store::b(&r, "background"))
+                })
+        })
+    };
+    fresh("calls", false) || fresh("pending", true)
+}
+
 fn pending_name(sid: &str, tool_use_id: &str) -> String {
     format!("{sid}-{tool_use_id}")
 }
