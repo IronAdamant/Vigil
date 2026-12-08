@@ -8,8 +8,11 @@ tells the main agent, with evidence. The agent decides; Vigil carries out the
 kill it asks for, announced and proven.
 
 One std-only Rust crate, no dependencies: the `vigil` CLI and the `vigil-mcp`
-stdio server (`vigil mcp` is the same program). macOS and 64-bit Windows;
-Linux compiles but reports that process reading is not supported yet.
+stdio server (`vigil mcp` is the same program). macOS and 64-bit Windows.
+Linux is not supported here and is left to forks: there are too many
+distributions to support from one place. It compiles, and says that it
+cannot read processes; `SPEC.md` section 14 lists the Linux calls a fork
+would start from.
 `SPEC.md` is the authority.
 
 ## Why

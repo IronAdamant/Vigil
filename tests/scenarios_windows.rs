@@ -1006,3 +1006,65 @@ fn a_leftover_of_a_plain_looking_call_is_registered() {
     let (code, out, err) = e.vigil(&["kill", &g.id]);
     assert_eq!(code, 0, "{out}{err}");
 }
+
+// 8 Dec: `vigil list --all` showed 100 groups that had ended up to 42 hours
+// before. It shows a day's worth and counts the rest; `--since` sets the
+// window and wins over `--all`.
+#[test]
+fn list_all_shows_a_day_of_ended_groups() {
+    use vigil::model::Activity;
+    let Some(e) = Env::new("since") else {
+        return;
+    };
+    let st = e.store();
+    let now = vigil::store::now();
+    for (id, ago) in [("trecent", 3600), ("told", 3 * 86400)] {
+        let g = Group {
+            id: id.into(),
+            class: "task".into(),
+            kind: "shell".into(),
+            session: e.sid.clone(),
+            registered: now - ago - 60,
+            ..Group::default()
+        };
+        g.save(&st).unwrap();
+        let a = Activity {
+            id: id.into(),
+            sampled_at: now - ago,
+            gone_at: now - ago,
+            ..Activity::default()
+        };
+        a.save(&st).unwrap();
+    }
+    let ids = |args: &[&str]| -> (Vec<String>, u64) {
+        let mut a = args.to_vec();
+        a.push("--json");
+        let (code, out, err) = e.vigil(&a);
+        assert_eq!(code, 0, "{err}");
+        let v = vigil::json::parse(&out).unwrap();
+        let ids = v
+            .get("groups")
+            .and_then(|g| g.as_array())
+            .unwrap()
+            .iter()
+            .filter_map(|g| g.get("id").and_then(|i| i.as_str()).map(str::to_string))
+            .collect();
+        let hidden = v.get("hidden_ended").and_then(|h| h.as_u64()).unwrap();
+        (ids, hidden)
+    };
+    assert_eq!(ids(&["list"]), (vec![], 0));
+    assert_eq!(ids(&["list", "--all"]), (vec!["trecent".to_string()], 1));
+    assert_eq!(
+        ids(&["list", "--since", "4d"]),
+        (vec!["told".to_string(), "trecent".to_string()], 0)
+    );
+    assert_eq!(ids(&["list", "--all", "--since", "10m"]), (vec![], 2));
+    let (_, text, _) = e.vigil(&["list", "--all"]);
+    assert!(
+        text.contains("1 group that ended more than 24h ago is not shown"),
+        "{text}"
+    );
+    let (code, _, err) = e.vigil(&["list", "--since", "soon"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("not a duration"), "{err}");
+}

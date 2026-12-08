@@ -204,7 +204,7 @@ Outside any repository (Mem-Harness rule): `$XDG_STATE_HOME/vigil` or `~/.local/
 
 ## 14. Platform layer
 
-One small OS module (the `mh-sys` idea), std only, no crates:
+One small OS module (the `mh-sys` idea), std only, no crates. macOS and 64-bit Windows are supported. Linux is not, and is left to forks (maintainer, 8 Dec: too many distributions to support from one place); its column below is where a fork would start, not a plan.
 
 | Need | macOS | Linux | Windows |
 |---|---|---|---|
@@ -219,7 +219,7 @@ macOS hides the environment of Apple binaries (`/bin/sh`, `sleep`) even from the
 
 ## 15. Tests for milestone 3
 
-From the investigation fixtures (`tests/fixtures`), on all three OSes where the OS allows:
+From the investigation fixtures (`tests/fixtures`), on macOS and Windows where the OS allows:
 
 - Busy means silent: the migration fixture (output every 5 s) for 15 minutes gets zero check-ins.
 - Long-running but busy is not idle: a CPU-bound group with no output stays active.
@@ -320,10 +320,17 @@ Stale processes said sooner, 8 December 2026 (sections 4, 8 and 12), the maintai
 - **Calls sent together on Windows** (section 2). With no pid marks a call's window ends in the second the next call began, and calls sent in one batch begin in the same second: a child carrying this session's id is taken by the first call that sees it, whatever the window's end. Its purpose may then be a sibling call's; its owner and session are right.
 - **The server hint** is not given when the last output says ready, listening or started. On Windows the signal is shown as "I/O", not "disk".
 - Windows: a process started after the cached process table was read is read anew (a test that asked about its own child within 250 ms of another read got nothing).
-- The macOS scenarios have not been run against these rules; the three new Windows scenarios (`an_idle_task_nobody_waits_on_is_reported`, `a_busy_task_delays_cannot_arrive_but_does_not_hide_it`, `stopping_with_an_idle_task_is_held_back_once`) have no macOS form yet.
+- The macOS scenarios have not been run against these rules; the three new Windows scenarios (`an_idle_task_nobody_waits_on_is_reported`, `a_busy_task_delays_cannot_arrive_but_does_not_hide_it`, `stopping_with_an_idle_task_is_held_back_once`) have no macOS form yet. (Done on 8 December, see the last entry.)
 
 Housekeeping, 8 December 2026 (sections 11 and 14), found on the first macOS run after the Windows work: after a reinstall a watcher and an MCP server of another session kept running the old build unnoticed, `vigil list --all` listed over 100 groups that had ended up to 42 hours before, and two test servers whose worktree had been deleted had run for 12 days unseen. The maintainer asked for each to be fixed.
 
 - **`vigil list --all` shows a day** (section 11). Groups that ended (gone, or a Monitor finished or expired) show for 24 hours; older ones are counted in a note. `--since <duration>` (`since` on `vigil_list`) sets the window and wins over `--all`. Records are still kept as section 13 says.
 - **An older build is named** (section 11). `vigil list` (a note, and `notes` in JSON) and `vigil ready` (its summary) say which Vigil processes run a program file that was replaced or deleted since they started: a watcher picks up the new build at its next start, an MCP server with its session. File times cannot tell this: a copy keeps the source's modified and birth times (macOS clones them, `cargo install` included), and the status-change time moves with no new file (seen: 35 minutes after an install, no extended attributes). So the file is the one the process has mapped (section 14: macOS `PROC_PIDREGIONPATHINFO2` from address 0, cross-checked with `proc_pidpath`): its device and inode against the file at its path now, and its link count. Not read on Windows, which refuses to delete a running program's file.
 - **A deleted program is reported wherever it runs** (section 11, scan). An orphaned group with a member whose program file has no names left is registered as `unmarked` even outside every project folder: nothing can start it again, so it is a leftover by any reading. Reported only, as for every unmarked group; `--unowned` to kill.
+
+Parity, 8 December 2026 (sections 14 and 15), after the housekeeping above:
+
+- **The stale-sooner rules are tested on macOS.** The Windows scenarios for them have macOS forms: a leftover reported after ten idle samples, a busy neighbour that delays cannot-arrive without hiding it, the Stop hook holding the agent back once for a watcher and once for the check-in, one late sample enough to hold a stop, and the leftover of a plain-looking call (a new fixture, `leave.c`: a child in a session of its own, carrying the session id; a compiled fixture, since macOS hides the environment of its own binaries). All pass unchanged: the rules needed no macOS fix.
+- **Not ported, by nature**: the trickle rule is Windows' (macOS counts storage bytes only, so a trickle through a device is never activity there); PowerShell; stopped processes (Vigil reads SIGSTOP on macOS and has no form of a suspended process on Windows); old builds and deleted programs (`sys::program` reads nothing on Windows). Kill is tested in each OS's own form (TERM then KILL; all members at once).
+- **Left for the next Windows run**: busy by proxy (a parent waiting while a child in another group writes the same output) has no Windows scenario, and the OS layer's "deleted while open" for a file is not checked there. The `--since` list scenario was ported; it reads records only.
+- **Linux is left to forks** (section 14).

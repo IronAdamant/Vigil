@@ -15,6 +15,11 @@ section 17, 8 December 2026):
 - `vigil scan` registers an orphaned group whose program was deleted while
   it ran as `unmarked`, wherever it runs: reported, never killed without
   `--unowned`.
+- The rules that say stale processes sooner are tested on macOS too: five
+  Windows scenarios have macOS forms (a new `leave.c` fixture), and all
+  passed without a change to Vigil.
+- Linux is not supported and is left to forks; it still compiles, and CI
+  still builds it. `vigil ready` there says so.
 
 Stale processes are said sooner (SPEC.md section 17, 8 December 2026):
 

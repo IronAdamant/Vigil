@@ -33,8 +33,9 @@ jobs:
 
       # macOS and Windows run everything, the process scenarios included
       # (macOS compiles the stall fixtures with cc; Windows builds the stall
-      # example and runs them through Git Bash). Linux builds Vigil and runs
-      # the portable tests: it does not read processes yet (SPEC.md 14).
+      # example and runs them through Git Bash). Linux is not supported (left
+      # to forks, SPEC.md 14); it builds Vigil and runs the portable tests, so
+      # a fork starts from code that compiles.
       - name: Test
         run: cargo test --locked
 

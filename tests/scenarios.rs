@@ -2,7 +2,9 @@
 //! stall fixtures in `tests/fixtures` (from the milestone 1 investigation).
 //! Each test drives the `vigil` binary with its own state folder, a fast
 //! sample period (`VIGIL_SAMPLE_SECS=1`) and hook input it writes itself, so
-//! no Claude Code session is needed. macOS only, for now (section 14).
+//! no Claude Code session is needed. macOS; `tests/scenarios_windows.rs`
+//! holds the Windows forms (SPEC.md section 17, "Parity", lists what each
+//! has that the other does not).
 #![cfg(target_os = "macos")]
 
 use std::os::unix::process::CommandExt;
@@ -14,7 +16,7 @@ use vigil::model::{Group, Session};
 use vigil::store::Store;
 
 const FIXTURES: &[&str] = &[
-    "build", "ingest", "serve", "test", "busy", "spin", "listen", "stubborn",
+    "build", "ingest", "serve", "test", "busy", "spin", "listen", "stubborn", "leave",
 ];
 
 /// Compile every fixture once per test run.
@@ -241,7 +243,8 @@ fn busy_output_is_silent_even_when_waited_on() {
     e.samples(5);
     let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
     assert!(!out.contains("tbusy"), "busy group reported:\n{out}");
-    assert!(e.state_of("tbusy").starts_with("busy"));
+    let state = e.state_of("tbusy");
+    assert!(state.starts_with("busy"), "{state}");
     reap(c);
 }
 
@@ -936,4 +939,123 @@ fn list_all_shows_a_day_of_ended_groups() {
     let (code, _, err) = e.vigil(&["list", "--since", "soon"]);
     assert_eq!(code, 2);
     assert!(err.contains("not a duration"), "{err}");
+}
+
+// The four scenarios below were written for Windows on 8 Dec with the rules
+// that say stale processes sooner (SPEC.md section 17); these are their
+// macOS forms. `stubborn` stands in for Windows' `stall quiet`: it says
+// "holding on" once and then does nothing.
+
+// A task nobody waits on that goes idle is brought up after ten idle
+// samples, not left for a person to find.
+#[test]
+fn an_idle_task_nobody_waits_on_is_reported() {
+    let mut e = Env::new("leftover");
+    let c = e.task("tleft", &fx("stubborn"));
+    e.samples(3);
+    let (_, early, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(!early.contains("leftover-review"), "{early}");
+    let out = e.stale_until(40, |o| o.contains("leftover-review"));
+    assert!(out.contains("nobody is waiting on it"), "{out}");
+    assert!(out.contains("(under the 1 % floor)"), "{out}");
+    reap(c);
+}
+
+// A hopeless wait is held back while another task is busy, then reported
+// with that said: a long busy task must not hide it for good.
+#[test]
+fn a_busy_task_delays_cannot_arrive_but_does_not_hide_it() {
+    let mut e = Env::new("hold");
+    std::fs::write(e.dir.join("never.log"), "nothing yet\n").unwrap();
+    let b = e.task("tbusy", &fx("spin"));
+    let w = e.task(
+        "twait",
+        "until grep -q 'ALL DONE' never.log; do sleep 2; done",
+    );
+    e.main_waits_on(&["twait"]);
+    e.samples(4);
+    assert!(!e.state_of("twait").contains("cannot"));
+    let out = e.stale_until(60, |o| o.contains("cannot-arrive"));
+    assert!(out.contains("may still be its producer"), "{out}");
+    reap(b);
+    reap(w);
+}
+
+// The Stop hook holds the main agent back, once each: first to ask for a
+// watcher (a task runs and nothing would say when it goes idle), then with
+// the check-in once the task is idle. After that the agent may stop.
+#[test]
+fn stopping_beside_a_running_task_is_held_back_once_each() {
+    let mut e = Env::new("stopblock");
+    let c = e.task("tstop", &fx("stubborn"));
+    let rest = ",\"background_tasks\":[{\"id\":\"tstop\",\"status\":\"running\"}]";
+    let first = e.hook("stop", &e.base_json("Stop", rest));
+    assert!(first.contains("\"decision\":\"block\""), "{first}");
+    assert!(first.contains("no Vigil watcher"), "{first}");
+    assert!(first.contains("vigil watch --session"), "{first}");
+    e.stale_until(40, |o| o.contains("waited-on-and-idle"));
+    let second = e.hook("stop", &e.base_json("Stop", rest));
+    assert!(second.contains("\"decision\":\"block\""), "{second}");
+    assert!(second.contains("waited-on-and-idle"), "{second}");
+    let third = e.hook("stop", &e.base_json("Stop", rest));
+    assert_eq!(third.trim(), "{}", "each said once");
+    reap(c);
+}
+
+// With no watcher, samples come only with hook calls. A single sample
+// taken two periods after the task went quiet is proof enough: stopping
+// then is held back (seen live, 8 Dec: 76 s idle, one sample, not held).
+#[test]
+fn one_late_sample_is_enough_to_hold_a_stop() {
+    let mut e = Env::new("latesample");
+    let c = e.task("tlate", &fx("stubborn"));
+    // One sample once the fixture is up (its start is activity), then none
+    // until the stop.
+    e.samples(1);
+    pause(4000);
+    let rest = ",\"background_tasks\":[{\"id\":\"tlate\",\"status\":\"running\"}]";
+    let out = e.hook("stop", &e.base_json("Stop", rest));
+    assert!(out.contains("\"decision\":\"block\""), "{out}");
+    reap(c);
+}
+
+// A command that does not read as detaching can still leave a process
+// behind (a program that moves a child to a session of its own). After
+// every returned call, an orphan started since the call began that carries
+// this session's id is registered (8 Dec: two such were missed on Windows).
+#[test]
+fn a_leftover_of_a_plain_looking_call_is_registered() {
+    let mut e = Env::new("plainleft");
+    let cmd = fx("leave");
+    let rest = format!(
+        ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-p\",\"tool_input\":{{\"command\":{},\"description\":\"plain call\"}}",
+        json_str(&cmd)
+    );
+    e.hook("pre-tool", &e.base_json("PreToolUse", &rest));
+    let mut sh = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(&cmd)
+        .current_dir(&e.dir)
+        .env("CLAUDE_CODE_SESSION_ID", &e.sid)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    sh.wait().unwrap();
+    pause(500);
+    let post = format!("{rest},\"tool_response\":{{\"stdout\":\"left one behind\"}}");
+    e.hook("post-tool", &e.base_json("PostToolUse", &post));
+    let st = e.store();
+    let g = Group::all(&st)
+        .into_iter()
+        .find(|g| g.class == "detached")
+        .unwrap_or_else(|| panic!("not registered: {:?}", Group::all(&st)));
+    e.pgids.push(g.pgid);
+    assert_eq!(g.purpose, "plain call");
+    assert_eq!(g.session, e.sid);
+    let (code, out, err) = e.vigil(&["kill", &g.id]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!alive(g.pgid));
 }
