@@ -40,6 +40,9 @@ section 17, 8 December 2026):
 - A task whose output is also written by a child that left its group is
   recorded as its shell, not as that child (seen on Windows, where pids
   come in no order).
+- The Windows scenarios end every shell they start, also when a scenario
+  fails before reaping it. One left running held the test run's output
+  open, so `cargo test | grep` never ended.
 
 Stale processes are said sooner (SPEC.md section 17, 8 December 2026):
 
