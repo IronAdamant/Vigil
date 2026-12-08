@@ -2,6 +2,13 @@
 
 [![CI](https://github.com/IronAdamant/Vigil/actions/workflows/ci.yml/badge.svg)](https://github.com/IronAdamant/Vigil/actions/workflows/ci.yml)
 
+**Vigil notices when an AI assistant is waiting on a background job that has
+stopped, and tells it.**
+
+<p align="center">
+  <img src="docs/vigil.gif" width="480" alt="Vigil spots a stuck test run, shows the agent the evidence, and lets it decide what to do">
+</p>
+
 ## In plain words
 
 AI coding assistants, such as Claude Code, often start jobs that run in the
@@ -40,7 +47,11 @@ marked it to keep.
 - **Needs:** Rust, to build it. It is one small program with nothing else
   to install.
 
-Setting it up takes a few commands; see [Install](#install) and
+**The easy way to set it up:** you can run this through your AI assistant.
+Ask it to install Vigil from https://github.com/IronAdamant/Vigil and set up
+its Claude Code hooks.
+
+To do it yourself, it takes a few commands; see [Install](#install) and
 [Claude Code hooks](#claude-code-hooks) below. Everything after this point
 is the technical detail.
 
