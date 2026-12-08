@@ -302,7 +302,11 @@ fn a_replaced_program_is_seen_as_replaced() {
     let pid = child.id() as i32;
     let before = sys::program(pid).expect("the program is read");
     assert!(
-        vigil::paths::same(&before.path, &vigil::paths::real(&at.to_string_lossy())),
+        // The name it was started under, which may be in the short form.
+        vigil::paths::same(
+            &vigil::paths::real(&before.path),
+            &vigil::paths::real(&at.to_string_lossy())
+        ),
         "{before:?}"
     );
     assert_eq!(exe(pid), Exe::Current);
