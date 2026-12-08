@@ -16,7 +16,7 @@ use vigil::model::{Group, Session};
 use vigil::store::Store;
 
 const FIXTURES: &[&str] = &[
-    "build", "ingest", "serve", "test", "busy", "spin", "listen", "stubborn", "leave",
+    "build", "ingest", "serve", "test", "busy", "spin", "listen", "stubborn", "leave", "launch",
 ];
 
 /// Compile every fixture once per test run.
@@ -143,6 +143,11 @@ impl Env {
     /// own process group, output to the task file. Then the PostToolUse
     /// hook registers it.
     fn task(&mut self, task: &str, script: &str) -> Child {
+        self.task_env(task, script, &[])
+    }
+
+    /// `task`, with variables in the task's environment.
+    fn task_env(&mut self, task: &str, script: &str, env: &[(&str, &str)]) -> Child {
         let out = self.output_path(task);
         let f = std::fs::File::create(&out).unwrap();
         let child = Command::new("/bin/sh")
@@ -150,6 +155,7 @@ impl Env {
             .arg(script)
             .current_dir(&self.dir)
             .env("PATH", format!("{}:/usr/bin:/bin", bin_dir().display()))
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .stdout(f.try_clone().unwrap())
             .stderr(f)
@@ -157,13 +163,61 @@ impl Env {
             .spawn()
             .unwrap();
         self.pgids.push(child.id() as i32);
+        self.registered(task, script);
+        child
+    }
+
+    /// The PostToolUse hook of a background Bash call that started
+    /// `script` as `task`.
+    fn registered(&self, task: &str, script: &str) {
+        let out = self.output_path(task);
         let rest = format!(
             ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-{task}\",\"tool_input\":{{\"command\":{},\"description\":\"{task} fixture\",\"run_in_background\":true}},\"tool_response\":{{\"backgroundTaskId\":\"{task}\",\"backgroundOutputPath\":\"{}\"}}",
             json_str(script),
             out.display()
         );
         self.hook("post-tool", &self.base_json("PostToolUse", &rest));
-        child
+    }
+
+    /// `task` the way Claude Code starts it, with Claude Code in the
+    /// picture: `launch` holds `env` and starts the shell in a group of its
+    /// own, so the shell's (hidden) environment came from a parent that
+    /// shows it. Returns the launcher and the shell's pid.
+    fn task_under_launcher(
+        &mut self,
+        task: &str,
+        script: &str,
+        env: &[(&str, &str)],
+    ) -> (Child, i32) {
+        let out = self.output_path(task);
+        let f = std::fs::File::create(&out).unwrap();
+        let launcher = Command::new(bin_dir().join("launch"))
+            .args(["/bin/sh", "-c", script])
+            .current_dir(&self.dir)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin_dir().display()))
+            .envs(env.iter().copied())
+            .stdin(Stdio::null())
+            .stdout(f.try_clone().unwrap())
+            .stderr(f)
+            .spawn()
+            .unwrap();
+        let me = launcher.id() as i32;
+        let end = Instant::now() + Duration::from_secs(5);
+        let shell = loop {
+            let snap = vigil::procs::Snapshot::take().unwrap();
+            if let Some(p) = snap
+                .procs
+                .values()
+                .find(|p| p.ppid == me && p.pgid == p.pid)
+            {
+                break p.pid;
+            }
+            assert!(Instant::now() < end, "launch started no shell");
+            pause(50);
+        };
+        self.pgids.push(shell);
+        self.registered(task, script);
+        (launcher, shell)
     }
 
     /// The main agent stops with these tasks running: it waits on them.
@@ -596,6 +650,11 @@ fn work_in_a_setsid_child_keeps_the_parent_busy() {
     for g in vigil::model::Group::all(&e.store()) {
         if g.session == e.sid && g.pgid > 1 {
             e.pgids.push(g.pgid);
+        }
+        // The child has its task's owner, not none.
+        if g.session == e.sid && g.class == "detached" {
+            assert_eq!(g.agent, "main", "{g:?}");
+            assert!(g.purpose.contains("a child of tparent"), "{g:?}");
         }
     }
     reap(c);
@@ -1058,4 +1117,150 @@ fn a_leftover_of_a_plain_looking_call_is_registered() {
     let (code, out, err) = e.vigil(&["kill", &g.id]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(!alive(g.pgid));
+}
+
+// A foreground call's output is a task file too (Windows, but the rule is
+// shared). While such a call of the session is in flight, an unknown task
+// file whose processes started during it is that call, not a task; once the
+// call has returned, the scan is the fallback it was.
+#[test]
+fn a_scan_leaves_a_foreground_call_in_flight_alone() {
+    let e = Env::new("fgscan");
+    let cmd = fx("stubborn");
+    let rest = format!(
+        ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-fg\",\"tool_input\":{{\"command\":{}}}",
+        json_str(&cmd)
+    );
+    e.hook("pre-tool", &e.base_json("PreToolUse", &rest));
+    pause(1100);
+    let out = e.output_path("tfg");
+    let f = std::fs::File::create(&out).unwrap();
+    let mut c = Command::new(&cmd)
+        .current_dir(&e.dir)
+        .stdout(f.try_clone().unwrap())
+        .stderr(f)
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    pause(1500);
+    let (code, text, _) = e.vigil(&["scan"]);
+    assert_eq!(code, 0);
+    assert!(!text.contains("tfg"), "{text}");
+    assert!(Group::load(&e.store(), "tfg").is_none());
+    let post = format!("{rest},\"tool_response\":{{\"stdout\":\"\"}}");
+    e.hook("post-tool", &e.base_json("PostToolUse", &post));
+    let (_, text, _) = e.vigil(&["scan"]);
+    assert!(text.contains("tfg (task, session sess-fgs"), "{text}");
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+// A variable in a wait's file name is read from the waiting shell's
+// environment where the OS shows it (SPEC.md section 17, 8 December 2026).
+// macOS hides the environment of its own binaries, and every shell Claude
+// Code runs (`/bin/zsh`, `/bin/bash`, `/bin/sh`) is one; the variable is
+// then read from the nearest ancestor that shows its environment (Claude
+// Code; here `launch`), and the answer says so.
+#[test]
+fn a_wait_on_a_file_named_with_a_variable_is_judged() {
+    let mut e = Env::new("varwait");
+    let logs = e.dir.join("var logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    // The log exists: a missing one makes grep complain into the task's
+    // output each poll, and a growing output is busy, rightly.
+    std::fs::write(logs.join("never.log"), "started\n").unwrap();
+    let logs = logs.display().to_string();
+    let (launcher, shell) = e.task_under_launcher(
+        "tvar",
+        "until grep -q 'ALL DONE' \"$VIGIL_T_LOGS/never.log\"; do sleep 1; done",
+        &[("VIGIL_T_LOGS", &logs)],
+    );
+    // What this case is about: the shell itself does not show it.
+    assert_eq!(vigil::sys::env_var(shell, "VIGIL_T_LOGS"), None);
+    e.main_waits_on(&["tvar"]);
+    let out = e.stale_until(40, |o| o.contains("cannot-arrive"));
+    assert!(out.contains("tvar"), "{out}");
+    assert!(out.contains("var logs/never.log open for writing"), "{out}");
+    assert!(
+        out.contains("variables were read from launch (pid"),
+        "{out}"
+    );
+    reap(launcher);
+}
+
+// A value read from an ancestor is a likely guess, not the shell's own: a
+// file it names that does not exist is not judged (a wrong guess names
+// one), and the wait is reported as idle.
+#[test]
+fn a_borrowed_variable_naming_no_file_is_not_judged() {
+    let mut e = Env::new("varmiss");
+    let logs = e.dir.join("nowhere").display().to_string();
+    let (launcher, _) = e.task_under_launcher(
+        "tmiss",
+        "until grep -qs 'ALL DONE' \"$VIGIL_T_LOGS/never.log\"; do sleep 1; done",
+        &[("VIGIL_T_LOGS", &logs)],
+    );
+    e.main_waits_on(&["tmiss"]);
+    let out = e.stale_until(40, |o| o.contains("waited-on-and-idle"));
+    assert!(out.contains("tmiss"), "{out}");
+    // A few more samples: still never judged.
+    e.samples(3);
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(!out.contains("cannot-arrive"), "{out}");
+    reap(launcher);
+}
+
+// No environment above the shell has the variable (the test process shows
+// its own, without it): the wait is left unjudged and reported as idle.
+#[test]
+fn a_variable_no_environment_has_is_not_judged() {
+    let mut e = Env::new("varnone");
+    std::fs::create_dir_all(e.dir.join("logs")).unwrap();
+    std::fs::write(e.dir.join("logs").join("never.log"), "started\n").unwrap();
+    let w = e.task_env(
+        "tnone",
+        "until grep -q 'ALL DONE' \"$VIGIL_T_LOGS/never.log\"; do sleep 1; done",
+        &[("VIGIL_T_LOGS", "logs")],
+    );
+    e.main_waits_on(&["tnone"]);
+    let out = e.stale_until(40, |o| o.contains("waited-on-and-idle"));
+    assert!(out.contains("tnone"), "{out}");
+    e.samples(3);
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(!out.contains("cannot-arrive"), "{out}");
+    reap(w);
+}
+
+// A session id that could not name a session is an error.
+#[test]
+fn a_malformed_session_id_is_an_error() {
+    let e = Env::new("badsid");
+    for args in [["list", "--session", "../x"], ["stale", "--session", "a b"]] {
+        let (code, out, err) = e.vigil(&args);
+        assert_ne!(code, 0, "{args:?}: {out}");
+        assert!(err.contains("not a session id"), "{args:?}: {err}");
+    }
+}
+
+// A wait the watcher reported as one that cannot complete is not reported
+// again by a hook as merely idle (a hook judges without a process snapshot).
+#[test]
+fn a_wait_told_as_cannot_arrive_is_not_told_again_as_idle() {
+    let mut e = Env::new("cannotonce");
+    std::fs::create_dir_all(e.dir.join("logs")).unwrap();
+    std::fs::write(e.dir.join("logs").join("none.log"), "started\n").unwrap();
+    let w = e.task("tdead", "tail -n0 -F logs/none.log | grep -q 'ALL DONE'");
+    e.main_waits_on(&["tdead"]);
+    e.stale_until(40, |o| o.contains("cannot-arrive"));
+    let (_, out, _) = e.vigil(&["watch", "--session", &e.sid.clone(), "--once"]);
+    assert!(out.contains("cannot-arrive"), "{out}");
+    e.store()
+        .remove("throttle", &format!("hookcheck-{}", e.sid));
+    let prompt = ",\"prompt\":\"<task-notification><task-id>bwatch</task-id><status>completed</status></task-notification>\"";
+    let ctx = e.hook("prompt-submit", &e.base_json("UserPromptSubmit", prompt));
+    assert!(!ctx.contains("tdead"), "told again: {ctx}");
+    let rest = ",\"background_tasks\":[{\"id\":\"tdead\",\"status\":\"running\"}]";
+    let stop = e.hook("stop", &e.base_json("Stop", rest));
+    assert!(!stop.contains("waited-on-and-idle"), "told again: {stop}");
+    reap(w);
 }

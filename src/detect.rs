@@ -250,7 +250,37 @@ pub fn cannot_arrive_for(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Op
             .find_map(|m| crate::sys::env_var(m.pid, name))
             .filter(|v| !v.is_empty())
     };
-    let why = cannot_arrive(&g.command, &g.project, snap, g.registered, now, Some(&env))?;
+    let judged = cannot_arrive(
+        &g.command,
+        &g.project,
+        snap,
+        g.registered,
+        now,
+        Some(&env),
+        None,
+    );
+    let why = match judged {
+        Some(why) => why,
+        None if g.members.iter().any(|m| env_shown(m.pid)) => return None,
+        // macOS hides the environment of its own binaries, and every shell
+        // Claude Code runs (`/bin/zsh`, `/bin/bash`, `/bin/sh`) is one
+        // (8 Dec). The nearest ancestor that shows its environment (Claude
+        // Code, for a Bash call) is where the shell's came from.
+        None => {
+            let (pid, comm) = env_ancestor(g, snap)?;
+            let env = |name: &str| crate::sys::env_var(pid, name).filter(|v| !v.is_empty());
+            let from = format!("{comm} (pid {pid})");
+            cannot_arrive(
+                &g.command,
+                &g.project,
+                snap,
+                g.registered,
+                now,
+                Some(&env),
+                Some(&from),
+            )?
+        }
+    };
     Some(if busy {
         format!("{why}; another task of this session is busy and may still be its producer: check that one first")
     } else {
@@ -258,8 +288,36 @@ pub fn cannot_arrive_for(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Op
     })
 }
 
+/// Whether the OS shows this process's environment: one with no `PATH` is
+/// taken as hidden.
+fn env_shown(pid: i32) -> bool {
+    crate::sys::env_var(pid, "PATH").is_some()
+}
+
+/// The nearest ancestor of the group's processes, of the same user, whose
+/// environment the OS shows: its pid and name.
+fn env_ancestor(g: &Group, snap: &Snapshot) -> Option<(i32, String)> {
+    let mut p = g.members.iter().find_map(|m| snap.procs.get(&m.pid))?;
+    // At most a few steps up: a chain of parents is short.
+    for _ in 0..8 {
+        let up = snap.procs.get(&p.ppid)?;
+        if up.pid <= 1 || up.uid != snap.uid || up.zombie {
+            return None;
+        }
+        if env_shown(up.pid) {
+            return Some((up.pid, up.comm.clone()));
+        }
+        p = up;
+    }
+    None
+}
+
 /// Why a file wait cannot complete, if it cannot. `since` is when the
 /// waiter started (a file that does not exist yet is judged from then).
+/// `borrowed` names the process `env` reads when it is not the waiting
+/// shell: its values are a likely guess, not the shell's own, so then a
+/// file that does not exist is not judged (a wrong guess names one), and
+/// the answer says where the values came from.
 pub fn cannot_arrive(
     cmd: &str,
     cwd: &str,
@@ -267,6 +325,7 @@ pub fn cannot_arrive(
     since: u64,
     now: u64,
     env: Option<shell::Env>,
+    borrowed: Option<&str>,
 ) -> Option<String> {
     let still = 2 * activity::sample_secs();
     let fw = match env {
@@ -319,6 +378,9 @@ pub fn cannot_arrive(
         if has == Some(true) {
             return None; // already there: the waiter will see it
         }
+        if borrowed.is_some() && !full.exists() {
+            return None; // perhaps not the shell's value of a variable
+        }
         if now.saturating_sub(changed) < still {
             return None; // written to (or waited on) too recently to judge
         }
@@ -336,12 +398,18 @@ pub fn cannot_arrive(
     if reasons.is_empty() {
         return None;
     }
-    Some(format!(
+    let mut why = format!(
         "waiting for \"{}\" in {}; it is not there and {}",
         fw.pattern,
         shown.join(", "),
         reasons.join("; ")
-    ))
+    );
+    if let Some(from) = borrowed {
+        why.push_str(&format!(
+            "; the file name's variables were read from {from}, as the waiting shell's environment is hidden"
+        ));
+    }
+    Some(why)
 }
 
 /// What a folder a `grep -r` wait reads holds: whether the pattern is in

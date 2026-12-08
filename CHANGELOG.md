@@ -26,7 +26,10 @@ section 17, 8 December 2026):
 - Windows tests for busy by proxy (a child with no console doing the
   work) and for a file deleted while a process writes to it.
 - A wait on a file named with a variable (`"$TEMP/out.log"`) is judged:
-  the variable is read from the waiting shell's environment.
+  the variable is read from the waiting shell's environment. macOS hides
+  that for its own shells, so there it is read from the nearest ancestor
+  that shows its environment (Claude Code); such a value judges only a
+  file that exists, and the answer names where it came from.
 - `vigil scan` leaves a foreground call in flight alone, and a child it
   finds through a task's output file has that task's owner.
 - `vigil list` and `vigil stale` reject a malformed session id.
