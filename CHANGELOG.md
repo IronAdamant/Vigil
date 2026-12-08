@@ -25,6 +25,8 @@ section 17, 8 December 2026):
   one now at the name it was started under.
 - Windows tests for busy by proxy (a child with no console doing the
   work) and for a file deleted while a process writes to it.
+- `vigil scan` on Windows no longer registers a process caught in its
+  first moment (it once took the `head` of its own pipeline for a task).
 - A task whose output is also written by a child that left its group is
   recorded as its shell, not as that child (seen on Windows, where pids
   come in no order).

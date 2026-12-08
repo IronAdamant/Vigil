@@ -73,6 +73,28 @@ fn excluded(ps: &[&ProcInfo]) -> bool {
     })
 }
 
+/// Windows: a process caught in its first moment is not attached to its
+/// console yet and reads as a group of its own. Seen on 8 December 2026:
+/// `vigil scan | head -5` registered its own `head` as a task about one
+/// run in forty (the call's output is a task file, and `head` held it).
+/// Such a group is left for the next scan, when it is in its console's
+/// group or still alone and then truly on its own. One second, by the
+/// clock: attaching takes milliseconds, and a child that has no console
+/// by design must still be found when its parent first reads idle (three
+/// seconds hid it from the busy-by-proxy scenario).
+fn newborn(ps: &[&ProcInfo], snap: &Snapshot) -> bool {
+    const MICROS: u64 = 1_000_000;
+    let [p] = ps else { return false };
+    let now_us = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    cfg!(windows)
+        && p.pgid == p.pid
+        && now_us.saturating_sub(p.start_us) < MICROS
+        && snap.procs.get(&p.ppid).is_some_and(|up| up.pgid != p.pgid)
+}
+
 /// A desktop app (an editor, a browser helper), not work an agent left: an
 /// app bundle under `/Applications` or anything under `/System`. Homebrew's
 /// Python runs from `.../Python.app/Contents/MacOS/Python` and Xcode's from
@@ -149,7 +171,11 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
             }
         }
         let Some((path, tp)) = found else { continue };
-        if !store::safe_name(&tp.task) || !store::safe_name(&tp.session) || excluded(ps) {
+        if !store::safe_name(&tp.task)
+            || !store::safe_name(&tp.session)
+            || excluded(ps)
+            || newborn(ps, &snap)
+        {
             continue;
         }
         if session.is_some_and(|s| s != tp.session) {
