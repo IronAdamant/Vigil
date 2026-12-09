@@ -438,6 +438,10 @@ fn end_group(c: Child) {
     reap(c);
 }
 
+/// A task that works (a line every half second) for two seconds and ends:
+/// a plain `sleep 2` reads idle and was reported as a stall (macOS CI).
+const SHORT_BUSY: &str = "for i in 1 2 3 4; do echo step $i; sleep 0.5; done";
+
 /// Wait up to `secs` for a task shell to end by itself.
 fn reap_after(mut c: Child, secs: u64) {
     let end = Instant::now() + Duration::from_secs(secs);
@@ -1441,7 +1445,7 @@ fn a_wait_told_as_cannot_arrive_is_not_told_again_as_idle() {
 #[test]
 fn a_hand_started_watcher_stays_after_a_clean_finish() {
     let mut e = Env::new("handstays");
-    let short = e.task("tshort", "sleep 2");
+    let short = e.task("tshort", SHORT_BUSY);
     e.main_waits_on(&["tshort"]);
     let mut w = e
         .cmd()
@@ -1473,7 +1477,7 @@ fn a_hand_started_watcher_stays_after_a_clean_finish() {
 #[test]
 fn the_hook_form_watcher_ends_in_silence_after_a_clean_finish() {
     let mut e = Env::new("hookquiet");
-    let short = e.task("tshort", "sleep 2");
+    let short = e.task("tshort", SHORT_BUSY);
     let w = e.hook_watch(&[], &e.base_json("PostToolUse", ""));
     reap_after(short, 10);
     let (code, out, err) = finish(w, 60);
