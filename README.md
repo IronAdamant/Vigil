@@ -119,6 +119,9 @@ new connection, and nobody holds the awaited file open for writing.
 
 ```sh
 cargo install --git https://github.com/IronAdamant/Vigil --locked
+
+# or pinned to the release
+cargo install --git https://github.com/IronAdamant/Vigil --tag v0.1.0 --locked
 ```
 
 or from a clone:
