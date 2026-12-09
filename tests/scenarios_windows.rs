@@ -1582,6 +1582,11 @@ fn a_cargo_waiting_on_a_lock_is_busy_while_the_holder_works() {
         !out.contains("vigil: tlock"),
         "reported while the holder works:\n{out}"
     );
+    // A full period before the next look: sample times are whole seconds,
+    // and two looks a few milliseconds apart on either side of a second
+    // count as a one-second window in which the holder had no time to work
+    // (macOS CI, 9 Dec: read idle once in two runs).
+    pause(1100);
     assert!(
         e.state_of("tlock").starts_with("busy"),
         "{}",
