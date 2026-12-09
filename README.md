@@ -131,6 +131,20 @@ cargo build --release
 cp target/release/vigil target/release/vigil-mcp ~/.local/bin/
 ```
 
+or from npm (macOS and 64-bit Windows; Node 18 or newer). The launcher
+runs the release binaries, which come in a platform package npm picks for
+you:
+
+```sh
+npm install -g @iron_adamant/vigil
+vigil --version
+```
+
+The hooks below start a Node process before Vigil each time they run. For
+the quickest hooks, point them at the binary itself: `npm root -g` names
+the folder, and the binaries are in
+`@iron_adamant/vigil-<platform>/` inside it.
+
 ## Claude Code hooks
 
 The hooks record what agents start and wait on. Each does local file work

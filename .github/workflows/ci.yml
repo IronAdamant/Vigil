@@ -41,3 +41,14 @@ jobs:
 
       - name: Release build
         run: cargo build --release --locked
+
+      - name: Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      # Packs the npm packages and runs the launchers on macOS and Windows;
+      # on Linux (no npm package) it checks only the versions.
+      - name: npm pack and launcher
+        shell: bash
+        run: bash npm/pack-check.sh

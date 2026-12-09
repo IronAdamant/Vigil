@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- npm packages: `@iron_adamant/vigil` (a Node launcher with the `vigil` and
+  `vigil-mcp` bins) and one platform package per release target
+  (`@iron_adamant/vigil-darwin-x64`, `-darwin-arm64`, `-windows-x64`)
+  holding the binaries. No Linux package.
+- `.github/workflows/release.yml`: on a `v*` tag, builds the three targets,
+  publishes the GitHub Release with `SHA256SUMS` and notes from this file,
+  then publishes the npm packages with provenance through npm trusted
+  publishing. Run by hand with an existing tag (such as `v0.1.0`), it adds
+  the archives to that release and publishes it to npm.
+- `npm/pack-check.sh` (run in CI) packs the packages and runs both
+  launchers; `tests/npm_versions.rs` keeps their versions equal to
+  `Cargo.toml`. One-time setup: `docs/NPM-FIRST-PUBLISH.md`.
+
 ## 0.1.0 (2026-12-10)
 
 From a live multi-agent project (SPEC.md section 17, 9 December 2026):
