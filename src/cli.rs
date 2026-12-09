@@ -20,9 +20,9 @@ Usage:
                           what needs a decision now, with evidence (changes nothing)
   vigil show ID [--json]  the full evidence block for one group
   vigil watch [--session ID] [--once]
-                          run with run_in_background: silent while busy, exits with
-                          a check-in when one is due (default session:
-                          $CLAUDE_CODE_SESSION_ID)
+                          run with run_in_background: silent while busy or after a
+                          clean finish, exits only with a check-in when one is due
+                          (default session: $CLAUDE_CODE_SESSION_ID)
   vigil expect ID DURATION [--by WHO]   how long it should take in all
   vigil keep ID [--until DURATION] [--by WHO]
                           leave it alone; nothing automatic touches it
@@ -35,6 +35,10 @@ Usage:
   vigil hook EVENT        Claude Code hook input on stdin (session-start,
                           session-end, pre-tool, post-tool, stop, subagent-stop,
                           prompt-submit); prints hook output or {}
+  vigil hook watch [--for DURATION]
+                          the watcher as an asyncRewake hook: exits 0 in silence
+                          when all ended cleanly, 2 with the check-in when one is
+                          due (runs at most DURATION, default 23h55m)
   vigil ready [--json]    readiness line for Mem-Harness
   vigil mcp               run the stdio MCP server (same as vigil-mcp)
   vigil help | --version
@@ -180,6 +184,7 @@ fn run(cmd: &str, rest: &[String]) -> Result<i32, String> {
                 &watch::Options {
                     session,
                     once: a.on("--once"),
+                    hook_budget: None,
                 },
             );
             print!("{}", o.text);
@@ -265,11 +270,35 @@ fn run(cmd: &str, rest: &[String]) -> Result<i32, String> {
             let Some(event) = rest.first() else {
                 return Err("usage: vigil hook EVENT < hook-input.json".into());
             };
-            let mut input = String::new();
-            let _ = std::io::stdin()
-                .take(4 * 1024 * 1024)
-                .read_to_string(&mut input);
-            println!("{}", hook::run(event, &input));
+            let read_input = || {
+                let mut input = String::new();
+                let _ = std::io::stdin()
+                    .take(4 * 1024 * 1024)
+                    .read_to_string(&mut input);
+                input
+            };
+            if event == "watch" {
+                // The hook form of the watcher (an `asyncRewake` hook): exit 2
+                // with the check-in on stderr wakes the main agent; exit 0
+                // says nothing.
+                let a = parse(&rest[1..], &["--for"], &[])?;
+                want(&a, 0, "hook watch [--for DURATION] < hook-input.json")?;
+                let budget = match a.val("--for") {
+                    Some(d) => crate::model::parse_duration(d)
+                        .filter(|s| *s > 0)
+                        .ok_or_else(|| format!("not a duration: {d:?}"))?,
+                    None => hook::HOOK_WATCH_SECS,
+                };
+                let o = hook::watch_hook(&read_input(), budget);
+                if !o.text.is_empty() {
+                    eprint!("{}", o.text);
+                    if !o.text.ends_with('\n') {
+                        eprintln!();
+                    }
+                }
+                return Ok(o.code);
+            }
+            println!("{}", hook::run(event, &read_input()));
             Ok(OK)
         }
         "ready" => {

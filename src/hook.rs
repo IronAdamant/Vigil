@@ -20,7 +20,125 @@ use crate::sys;
 /// Hook-time check-ins for an active main agent: at most this often.
 pub const HOOK_CHECK_SECS: u64 = 60;
 
-pub const WATCH_LINE: &str = "Vigil watches the background processes of this session. When you start background work, also run `vigil watch --session {sid}` with run_in_background: it stays silent while things are busy and finishes with a check-in when something needs your decision (an idle process an agent waits on, a wait that cannot complete, a leftover). Decide, then start it again.";
+/// The session start line when the agent starts the watcher by hand.
+pub const WATCH_LINE: &str = "Vigil watches the background processes of this session. When you start background work, also run `vigil watch --session {sid}` with run_in_background, once: it stays silent while things are busy or end cleanly, and finishes only with a check-in when something needs your decision (an idle process an agent waits on, a wait that cannot complete, a leftover). Decide, then start it again. While nothing needs you it keeps running, so do not wait for it to end.";
+
+/// The session start line when the hook form starts the watcher.
+pub const HOOK_WATCH_LINE: &str = "Vigil watches the background processes of this session. Its watcher starts by itself (a hook) after your shell calls and when you stop, stays silent while things are busy or end cleanly, and wakes you with a check-in only when something needs your decision (an idle process an agent waits on, a wait that cannot complete, a leftover). Do not run `vigil watch` yourself.";
+
+/// How long the hook form's watcher runs before it ends, by default: its
+/// hook entry's `timeout` (a day, in the README's snippet) less five
+/// minutes, so it ends on its own before Claude Code ends it.
+pub const HOOK_WATCH_SECS: u64 = 24 * 3600 - 300;
+
+fn watch_line(by_hook: bool, sid: &str) -> String {
+    if by_hook {
+        HOOK_WATCH_LINE.to_string()
+    } else {
+        WATCH_LINE.replace("{sid}", sid)
+    }
+}
+
+/// Whether Claude Code's settings start the watcher through the hook form:
+/// a command hook with `asyncRewake` that runs `vigil hook watch`, in the
+/// user's settings (`$CLAUDE_CONFIG_DIR`, else `~/.claude`) or the
+/// project's (`.claude/settings.json`, `.claude/settings.local.json` under
+/// `$CLAUDE_PROJECT_DIR`, else the hook's `cwd`). Read, never written.
+/// Managed settings and plugins are not read: there the agent is told to
+/// start the watcher by hand, and a second watcher is refused.
+pub fn hook_form(cwd: &str) -> bool {
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let mut files = Vec::new();
+    let config = env("CLAUDE_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            let h = crate::paths::home();
+            (!h.is_empty()).then(|| std::path::PathBuf::from(h).join(".claude"))
+        });
+    if let Some(c) = config {
+        files.push(c.join("settings.json"));
+    }
+    let project = env("CLAUDE_PROJECT_DIR").unwrap_or_else(|| cwd.to_string());
+    if !project.is_empty() {
+        let p = std::path::PathBuf::from(crate::paths::native(&project)).join(".claude");
+        files.push(p.join("settings.json"));
+        files.push(p.join("settings.local.json"));
+    }
+    files.iter().any(|f| {
+        std::fs::read_to_string(f)
+            .ok()
+            .and_then(|t| json::parse(&t).ok())
+            .is_some_and(|v| starts_watcher(&v))
+    })
+}
+
+/// The settings hold a command hook with `asyncRewake` that runs
+/// `vigil hook watch` (as one command line, or a program and its `args`).
+pub fn starts_watcher(settings: &Value) -> bool {
+    let Some(Value::Object(events)) = settings.get("hooks") else {
+        return false;
+    };
+    let list = |v: Option<&Value>| v.and_then(Value::as_array).unwrap_or_default().to_vec();
+    events.iter().any(|(_, entries)| {
+        list(Some(entries)).iter().any(|e| {
+            list(e.get("hooks")).iter().any(|h| {
+                if !store::b(h, "asyncRewake") {
+                    return false;
+                }
+                let mut words: Vec<String> = s(h, "command")
+                    .split_whitespace()
+                    .map(|w| w.trim_matches(|c| c == '"' || c == '\'').to_string())
+                    .collect();
+                words.extend(
+                    list(h.get("args"))
+                        .iter()
+                        .filter_map(|a| a.as_str().map(str::to_string)),
+                );
+                words.windows(3).any(|w| {
+                    let prog = crate::paths::file_name(&w[0]).to_ascii_lowercase();
+                    (prog == "vigil" || prog == "vigil.exe") && w[1] == "hook" && w[2] == "watch"
+                }) || {
+                    // A path with spaces, split above: the program's last word.
+                    let joined = words.join(" ").to_ascii_lowercase();
+                    joined.contains("vigil") && joined.contains(" hook watch")
+                }
+            })
+        })
+    })
+}
+
+/// `vigil hook watch`: the watcher in hook form, run by Claude Code as an
+/// `asyncRewake` hook after the main agent's shell calls and at its stop
+/// (SPEC.md section 10). It runs while the session's work runs, ends
+/// silently (exit 0) when all of it ended with nothing to decide, and exits
+/// with `watch::REWAKE` (2) and the check-in when a decision is due, which
+/// wakes the main agent at once. A sub-agent's hook call does not start one:
+/// check-ins are the main agent's.
+pub fn watch_hook(stdin: &str, budget: u64) -> crate::watch::Outcome {
+    let quiet = || crate::watch::Outcome {
+        text: String::new(),
+        code: 0,
+    };
+    let Ok(v) = json::parse(stdin) else {
+        return quiet();
+    };
+    let sid = s(&v, "session_id");
+    if !store::safe_name(&sid) || !s(&v, "agent_id").is_empty() {
+        return quiet();
+    }
+    let st = Store::open();
+    std::panic::catch_unwind(|| {
+        crate::watch::watch(
+            &st,
+            &crate::watch::Options {
+                session: Some(sid.clone()),
+                once: false,
+                hook_budget: Some(budget),
+            },
+        )
+    })
+    .unwrap_or_else(|_| quiet())
+}
 
 fn context(event: &str, text: &str) -> String {
     Value::obj(vec![(
@@ -79,11 +197,6 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
                 return None; // Claude Code's own helper agents
             }
             stopped(st, &v, &sid, &agent, &agent_type, now);
-            if event != "stop" {
-                return None;
-            }
-            // The main agent is about to stop: what is due a decision is
-            // said now, once, instead of waiting for someone to look.
             let block = |reason: String| {
                 Value::obj(vec![
                     ("decision", Value::str("block")),
@@ -91,10 +204,20 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
                 ])
                 .to_json()
             };
-            if let Some(t) = hook_checkin(st, &sid, now, true) {
+            if event != "stop" {
+                return subagent_hold(st, &v, &sid, &agent, now).map(block);
+            }
+            // The main agent is about to stop: what is due a decision is
+            // said now, once, instead of waiting for someone to look.
+            if let Some(t) = hook_checkin(st, &sid, &cwd, now, true) {
                 return Some(block(format!(
                     "Before you stop, decide these (kill what is stuck or no longer needed; `vigil expect` or `vigil keep` what should go on):\n\n{t}"
                 )));
+            }
+            // The hook form starts a watcher at this very stop: nothing is
+            // left unwatched once the agent is quiet.
+            if hook_form(&cwd) {
+                return None;
             }
             // Nothing is due yet, but once the agent has stopped no hook
             // runs: only a watcher can say that a task went idle (8 Dec: a
@@ -135,7 +258,7 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
                 }
             }
             active(st, &sid, "main");
-            hook_checkin(st, &sid, now, false).map(|t| context("UserPromptSubmit", &t))
+            hook_checkin(st, &sid, &cwd, now, false).map(|t| context("UserPromptSubmit", &t))
         }
         _ => None,
     }
@@ -161,9 +284,10 @@ pub fn notification(prompt: &str) -> Option<(String, String)> {
 /// The agent is working again: it no longer waits.
 fn active(st: &Store, sid: &str, agent: &str) {
     let mut w = Waiter::load(st, sid, agent);
-    if w.stopped_at > 0 || !w.waiting_on.is_empty() {
+    if w.stopped_at > 0 || !w.waiting_on.is_empty() || !w.subagents.is_empty() {
         w.stopped_at = 0;
         w.waiting_on.clear();
+        w.subagents.clear();
         let _ = w.save(st);
     }
 }
@@ -230,7 +354,7 @@ fn session_start(st: &Store, sid: &str, cwd: &str, now: u64) -> Option<String> {
             st.remove("calls", &name);
         }
     }
-    let mut text = WATCH_LINE.replace("{sid}", sid);
+    let mut text = watch_line(hook_form(cwd), sid);
     // What this session itself still has running, and when this was said:
     // a resumed session needs to know, and Claude Code was seen to leave
     // out a start line identical to one already in the conversation (8
@@ -540,14 +664,16 @@ fn post_tool(
     let mut lines = Vec::new();
     if registered {
         if let Some(mut s0) = Session::load(st, sid) {
-            if !s0.nudged && !watch_running(st, sid) {
+            // The hook form starts the watcher beside this hook: nothing to
+            // ask of the agent.
+            if !s0.nudged && !watch_running(st, sid) && !hook_form(cwd) {
                 s0.nudged = true;
                 let _ = s0.save(st);
                 lines.push(WATCH_LINE.replace("{sid}", sid));
             }
         }
     }
-    if let Some(t) = hook_checkin(st, sid, now, false) {
+    if let Some(t) = hook_checkin(st, sid, cwd, now, false) {
         lines.push(t);
     }
     (!lines.is_empty()).then(|| context("PostToolUse", &lines.join("\n\n")))
@@ -850,19 +976,98 @@ fn stopped(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now:
             }
         })
         .collect();
+    // Sub-agents still running: the shells they start after this stop are
+    // the main agent's to hear about, so a watcher keeps going for them.
+    let subagents: Vec<String> = tasks
+        .iter()
+        .filter(|t| s(t, "status") == "running" && s(t, "type") == "subagent")
+        .map(|t| s(t, "id"))
+        .filter(|id| running.contains(id))
+        .collect();
     let mut w = Waiter::load(st, sid, agent);
     w.agent_type = agent_type.to_string();
     if running.is_empty() {
-        if w.stopped_at == 0 && w.waiting_on.is_empty() {
+        if w.stopped_at == 0 && w.waiting_on.is_empty() && w.subagents.is_empty() {
             return;
         }
         w.stopped_at = 0;
         w.waiting_on.clear();
+        w.subagents.clear();
     } else {
         w.stopped_at = now;
         w.waiting_on = running;
+        w.subagents = subagents;
     }
     let _ = w.save(st);
+}
+
+/// A sub-agent that stops while shells it started still run is held back
+/// once (9 Dec: twice a sub-agent ended "waiting on background work" with
+/// no report and its runs unfinished, and nothing wakes a sub-agent that has
+/// ended). Its own groups only, that are still running and that it did not
+/// mark with `vigil keep` or `vigil expect`. Not when the stop already
+/// follows a stop hook's block (`stop_hook_active`), and once for each set
+/// of shells. Returns the reason to block with.
+fn subagent_hold(st: &Store, v: &Value, sid: &str, agent: &str, now: u64) -> Option<String> {
+    if agent == "main" || store::b(v, "stop_hook_active") {
+        return None;
+    }
+    let tasks = v
+        .get("background_tasks")
+        .and_then(Value::as_array)
+        .map(|a| a.to_vec())
+        .unwrap_or_default();
+    let listed_running = |id: &str| {
+        tasks
+            .iter()
+            .any(|t| s(t, "id") == id && s(t, "status") == "running")
+    };
+    let mine: Vec<Group> = Group::all(st)
+        .into_iter()
+        .filter(|g| g.session == sid && g.agent == agent && g.kind == "shell")
+        .filter(|g| g.finished.is_empty())
+        .filter(|g| {
+            let d = crate::model::Decision::load(st, &g.id);
+            !d.kept(now) && d.expect_secs == 0
+        })
+        .collect();
+    if mine.is_empty() {
+        return None;
+    }
+    let snap = Snapshot::take().ok()?;
+    let mut left: Vec<String> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    for mut g in mine {
+        if crate::model::Activity::load(st, &g.id).gone_at > 0 && !listed_running(&g.id) {
+            continue;
+        }
+        if g.pgid == 0 && activity::resolve(&mut g, &snap) {
+            let _ = g.save(st);
+        }
+        let alive = !activity::live_members(&g, &snap).is_empty();
+        if alive || listed_running(&g.id) {
+            ids.push(g.id.clone());
+            left.push(format!(
+                "{} \"{}\" (running {})",
+                g.id,
+                g.purpose,
+                crate::model::fmt_duration(now.saturating_sub(g.registered))
+            ));
+        }
+    }
+    if left.is_empty() {
+        return None;
+    }
+    left.sort();
+    ids.sort();
+    let key = format!("subhold@{sid}@{agent}@{}", ids.join(","));
+    if !detect::claim_told(st, &key, now) {
+        return None;
+    }
+    Some(format!(
+        "You are ending while shells you started still run: {}. Nothing will wake you when they finish, so your report would not include them. Either wait for them with one blocking call (a foreground wait that returns when they end), or kill those you no longer need (`vigil kill <id>`); then write your report with their results. If one must outlive you, mark it with `vigil keep <id>` and say so in your report.",
+        left.join(", ")
+    ))
 }
 
 /// Is a `vigil watch` running for this session?
@@ -878,7 +1083,7 @@ pub fn watch_running(st: &Store, sid: &str) -> bool {
 
 /// Check-ins for an active main agent when no watcher is running: sample
 /// this session's groups, at most once a minute, and tell what is due.
-fn hook_checkin(st: &Store, sid: &str, now: u64, at_stop: bool) -> Option<String> {
+fn hook_checkin(st: &Store, sid: &str, cwd: &str, now: u64, at_stop: bool) -> Option<String> {
     if watch_running(st, sid) {
         return None;
     }
@@ -914,14 +1119,19 @@ fn hook_checkin(st: &Store, sid: &str, now: u64, at_stop: bool) -> Option<String
         session: Some(sid.to_string()),
         include_told: false,
     };
-    let found = detect::findings(st, &scope, None, now);
+    let found: Vec<detect::Finding> = detect::findings(st, &scope, None, now)
+        .into_iter()
+        .filter(|f| detect::claim_told(st, &f.key, now))
+        .collect();
     if found.is_empty() {
         return None;
     }
-    for f in &found {
-        detect::mark_told(st, &f.key, now);
-    }
-    Some(evidence::checkin(&found, Some(sid), now))
+    let form = if hook_form(cwd) {
+        evidence::Watcher::ByHook
+    } else {
+        evidence::Watcher::ByHand
+    };
+    Some(evidence::checkin(&found, Some(sid), now, form))
 }
 
 #[cfg(test)]
@@ -963,6 +1173,35 @@ mod tests {
         let a = Window::of(&records[0].1, &records);
         assert_eq!(a.next_mark, 12);
         assert!(a.holds_group(99_995) && a.holds_group(3) && !a.holds_group(20));
+    }
+
+    #[test]
+    fn finds_the_hook_form_in_settings() {
+        let yes = [
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"vigil hook watch","asyncRewake":true,"timeout":86400}]}]}}"#,
+            r#"{"hooks":{"PostToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"C:\\Users\\me\\.cargo\\bin\\vigil.exe","args":["hook","watch"],"asyncRewake":true}]}]}}"#,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"\"/Users/me/My Tools/vigil\" hook watch --for 2h","asyncRewake":true}]}]}}"#,
+        ];
+        for s in yes {
+            assert!(
+                super::starts_watcher(&crate::json::parse(s).unwrap()),
+                "{s}"
+            );
+        }
+        let no = [
+            // Not woken by it: plain async, or no flag at all.
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"vigil hook watch","async":true}]}]}}"#,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"vigil hook stop"}]}]}}"#,
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"vigil hook stop","asyncRewake":true}]}]}}"#,
+            r#"{"permissions":{}}"#,
+            r#"{"hooks":[]}"#,
+        ];
+        for s in no {
+            assert!(
+                !super::starts_watcher(&crate::json::parse(s).unwrap()),
+                "{s}"
+            );
+        }
     }
 
     #[test]

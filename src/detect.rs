@@ -186,6 +186,18 @@ pub fn mark_told(st: &Store, key: &str, now: u64) {
     );
 }
 
+/// Mark a finding as delivered unless another deliverer did first: true when
+/// this caller is the one to tell it. With the hook form, the watcher and
+/// the Stop hook start at the same moment and must not both tell it.
+pub fn claim_told(st: &Store, key: &str, now: u64) -> bool {
+    st.create(
+        "told",
+        &crate::model::argv_hash(&[key.to_string()]),
+        &Value::obj(vec![("key", Value::str(key)), ("at", Value::uint(now))]),
+    )
+    .unwrap_or(true)
+}
+
 /// Another live group writes to the same output and is busy.
 pub fn busy_relative(st: &Store, g: &Group, a: &Activity) -> bool {
     let mine: Vec<&str> = std::iter::once(g.output.as_str())

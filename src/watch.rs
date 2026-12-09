@@ -1,14 +1,16 @@
 //! `vigil watch` (SPEC.md section 10): run by the main agent as a background
-//! task. Silent while everything is busy; exits with the check-in as its
-//! output when one is due, so Claude Code's completion notification wakes the
-//! agent with it. Also applies the section 9 rule (kill what an ended session
-//! left running for an hour, unless kept) and prunes old records (section 13).
+//! task, or by Claude Code as an `asyncRewake` hook (`vigil hook watch`).
+//! Silent while everything is busy and after a clean finish; ends with the
+//! check-in when one is due, so Claude Code's completion notification (or
+//! the hook's exit code 2) wakes the agent with it. Also applies the section
+//! 9 rule (kill what an ended session left running for an hour, unless
+//! kept) and prunes old records (section 13).
 
 use crate::activity;
 use crate::detect::{self, Scope};
 use crate::evidence;
 use crate::kill;
-use crate::model::{fmt_duration, Activity, Group, Session};
+use crate::model::{fmt_duration, Activity, Group, Session, Waiter};
 use crate::store::{self, Store};
 use crate::sys;
 use std::io::Write;
@@ -23,13 +25,22 @@ pub struct Options {
     pub session: Option<String>,
     /// One round only, then report (tests and `vigil watch --once`).
     pub once: bool,
+    /// Started by the hook form (`vigil hook watch`, an `asyncRewake` hook)
+    /// with this many seconds to run before its hook's timeout; `None` when
+    /// the agent started it with run_in_background.
+    pub hook_budget: Option<u64>,
 }
+
+/// Exit code of the hook form that wakes the agent with the text.
+pub const REWAKE: i32 = 2;
 
 #[derive(Debug)]
 pub struct Outcome {
     pub text: String,
-    /// 0 for a check-in or a clean stop; 1 when a rule kill failed or a
-    /// second watcher was refused; 2 when processes cannot be read.
+    /// Started by hand: 0 for a check-in or a stop, 1 when a rule kill
+    /// failed or a second watcher was refused, 2 when processes cannot be
+    /// read. In hook form: 0 says nothing (nothing needs the agent), 2
+    /// (`REWAKE`) wakes it with the text, 1 is an error it is not woken for.
     pub code: i32,
 }
 
@@ -226,13 +237,69 @@ pub fn findings_checked(
     }
 }
 
+/// The main agent stopped while sub-agents it started still run: their
+/// shells may start after the watcher looked, so it keeps going.
+fn subagents_running(st: &Store, sid: &str) -> bool {
+    let w = Waiter::load(st, sid, "main");
+    w.stopped_at > 0 && !w.subagents.is_empty()
+}
+
+/// What of the scope still runs, not kept: the hook form's watcher names
+/// these when its time is up.
+fn running_unkept(
+    st: &Store,
+    scope: &Scope,
+    snap: &crate::procs::Snapshot,
+    now: u64,
+) -> Vec<String> {
+    let mut ids: Vec<String> = Group::all(st)
+        .into_iter()
+        .filter(|g| in_scope(g, scope) && g.kind == "shell" && g.pgid != 0)
+        .filter(|g| Activity::load(st, &g.id).gone_at == 0)
+        .filter(|g| !activity::live_members(g, snap).is_empty())
+        .filter(|g| !crate::model::Decision::load(st, &g.id).kept(now))
+        .map(|g| format!("{} \"{}\"", g.id, g.purpose))
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn kills_text(kills: &[String]) -> String {
+    if kills.is_empty() {
+        return String::new();
+    }
+    let mut text = "vigil: applied the session-ended rule (an hour after a session ended, its leftovers are killed unless kept):\n".to_string();
+    for k in kills {
+        text.push_str(&format!("  {k}\n"));
+    }
+    text.push('\n');
+    text
+}
+
 /// Run the watcher until something needs the main agent.
+///
+/// It ends only when the agent has something to decide (9 Dec: its exit as
+/// a background task woke the agent six times in a day when everything
+/// had ended cleanly, though each task's own notification had already said
+/// so). Started by hand it stays for the session and watches what comes
+/// next; in hook form it ends silently, and the next hook call starts one.
 pub fn watch(st: &Store, opts: &Options) -> Outcome {
+    let by_hook = opts.hook_budget.is_some();
+    // In hook form only `REWAKE` wakes the agent; a silent end says nothing.
+    let quiet = |code: i32| out(String::new(), code);
     if let Some(s) = &opts.session {
         if !store::safe_name(s) {
-            return out(format!("vigil: not a session id: {s:?}"), 2);
+            return out(
+                format!("vigil: not a session id: {s:?}"),
+                if by_hook { 1 } else { 2 },
+            );
         }
     }
+    let form = if by_hook {
+        evidence::Watcher::ByHook
+    } else {
+        evidence::Watcher::ByHand
+    };
     let scope = Scope {
         session: opts.session.clone(),
         include_told: false,
@@ -240,12 +307,19 @@ pub fn watch(st: &Store, opts: &Options) -> Outcome {
     let name = opts.session.clone().unwrap_or_else(|| "all".into());
     let _lock = match lock(st, &name) {
         Ok(l) => l,
+        // One watcher per session: in hook form, every later hook call
+        // finds the first one running and leaves quietly.
+        Err(_) if by_hook => return quiet(0),
         Err(e) => return out(e, 1),
     };
     prune(st, store::now());
     let period = Duration::from_secs(activity::sample_secs());
     let min_gap = Duration::from_secs(activity::min_window());
+    let began = Instant::now();
     let mut empty_rounds = 0;
+    // Rule kills done and not yet told: they need no decision, so they go
+    // with the next check-in instead of waking the agent.
+    let mut killed: Vec<String> = Vec::new();
     loop {
         let round = Instant::now();
         let now = store::now();
@@ -254,63 +328,85 @@ pub fn watch(st: &Store, opts: &Options) -> Outcome {
         }
         let snap = match detect::sample_all(st, now) {
             Ok(s) => s,
-            Err(e) => return out(format!("vigil: cannot read processes: {e}"), 2),
+            Err(e) => {
+                return out(
+                    format!("vigil: cannot read processes: {e}"),
+                    if by_hook { 1 } else { 2 },
+                )
+            }
         };
         let (kills, failed) = rule_kills(st, now);
-        let found = findings_checked(st, &scope, &snap, now);
-        if !found.is_empty() || !kills.is_empty() {
-            for f in &found {
-                detect::mark_told(st, &f.key, now);
-            }
-            let mut text = String::new();
-            if !kills.is_empty() {
-                text.push_str("vigil: applied the session-ended rule (an hour after a session ended, its leftovers are killed unless kept):\n");
-                for k in &kills {
-                    text.push_str(&format!("  {k}\n"));
-                }
-                text.push('\n');
-            }
+        killed.extend(kills);
+        let found: Vec<detect::Finding> = findings_checked(st, &scope, &snap, now)
+            .into_iter()
+            .filter(|f| detect::claim_told(st, &f.key, now))
+            .collect();
+        if !found.is_empty() || failed {
+            let mut text = kills_text(&killed);
             if !found.is_empty() {
-                text.push_str(&evidence::checkin(&found, opts.session.as_deref(), now));
-            } else if let Some(s) = &opts.session {
-                text.push_str(&format!(
-                    "Start `vigil watch --session {s}` again with run_in_background, so you are told about the next one.\n"
+                text.push_str(&evidence::checkin(
+                    &found,
+                    opts.session.as_deref(),
+                    now,
+                    form,
                 ));
+            } else {
+                text.push_str(
+                    "A kill left processes behind (above): decide what to do with them.\n",
+                );
             }
-            return out(text, i32::from(failed));
+            let code = if by_hook { REWAKE } else { i32::from(failed) };
+            return out(text, code);
         }
         if let Some(s) = &opts.session {
             if !detect::session_alive(st, s, now) {
-                return out(format!("vigil: session {s} has ended; watch stopped."), 0);
+                return if by_hook {
+                    quiet(0)
+                } else {
+                    out(format!("vigil: session {s} has ended; watch stopped."), 0)
+                };
             }
         }
         if opts.once {
-            return out("vigil: nothing needs a decision.".into(), 0);
+            let mut text = kills_text(&killed);
+            text.push_str("vigil: nothing needs a decision.");
+            return out(text, 0);
+        }
+        if let Some(budget) = opts.hook_budget {
+            if began.elapsed() >= Duration::from_secs(budget) {
+                // Its hook is about to time out. What still runs and is not
+                // kept would go unwatched while the agent is quiet: say so.
+                let left = running_unkept(st, &scope, &snap, now);
+                if left.is_empty() {
+                    return quiet(0);
+                }
+                return out(
+                    format!(
+                        "{}vigil: the watcher has run for {}, as long as its hook may; these still run and nothing watches them while you are quiet: {}.\nNothing is wrong with them yet. Decide whether each should go on (`vigil keep <id>`, or `vigil expect <id> <duration>`) or end (`vigil kill <id>`); the watcher starts again at your next shell call or stop.\n",
+                        kills_text(&killed),
+                        fmt_duration(budget),
+                        left.join(", ")
+                    ),
+                    REWAKE,
+                );
+            }
         }
         let (pids, mut pending) = watched(st, &scope, &snap, now);
         // A background command that detached may still leave children to
         // find (hook::settle_pending): give it its first minute.
         if let Some(s) = &opts.session {
-            pending |= detach_pending(st, s, now);
+            pending |= detach_pending(st, s, now) || subagents_running(st, s);
         }
         if pids.is_empty() && !pending {
             empty_rounds += 1;
             // Two rounds, so a watcher started just before its task is
             // registered does not stop at once.
-            if empty_rounds >= 2 {
-                let again = match &opts.session {
-                    Some(s) => format!(
-                        " Start `vigil watch --session {s}` again with your next background work."
-                    ),
-                    None => String::new(),
-                };
-                return out(
-                    format!(
-                        "vigil: nothing left to watch; all watched processes have ended.{again}"
-                    ),
-                    0,
-                );
+            if empty_rounds >= 2 && by_hook {
+                // Everything ended cleanly: nothing to say, nobody woken.
+                return quiet(0);
             }
+            // Started by hand it stays: its exit would wake the agent for
+            // nothing, and it watches the session's next background work.
         } else {
             empty_rounds = 0;
         }
