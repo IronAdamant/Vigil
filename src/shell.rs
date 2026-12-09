@@ -192,12 +192,14 @@ pub fn unwrap_claude(argv: &[String]) -> String {
 /// not hold it (Windows).
 pub const CLAUDE_SHELL: &str = "(Claude Code shell: its command is not in its arguments)";
 
-/// The command runs `vigil watch`: Vigil's own watcher, never a watched group.
+/// The command runs `vigil watch` or its hook form `vigil hook watch`:
+/// Vigil's own watcher, never a watched group.
 pub fn runs_vigil_watch(cmd: &str) -> bool {
     let t = tokens(cmd);
-    t.windows(2).any(|w| {
+    t.windows(2).enumerate().any(|(i, w)| {
         let prog = crate::paths::file_name(&w[0]);
-        (prog == "vigil" || prog == "vigil.exe") && w[1] == "watch"
+        (prog == "vigil" || prog == "vigil.exe")
+            && (w[1] == "watch" || (w[1] == "hook" && t.get(i + 2).is_some_and(|x| x == "watch")))
     })
 }
 
@@ -739,6 +741,9 @@ mod tests {
         assert!(super::runs_vigil_watch("/usr/local/bin/vigil watch"));
         assert!(!super::runs_vigil_watch("vigil list"));
         assert!(!super::runs_vigil_watch("echo vigil; watch ls"));
+        // The hook form is Vigil's watcher too; other hooks are not.
+        assert!(super::runs_vigil_watch("vigil hook watch --for 1h"));
+        assert!(!super::runs_vigil_watch("vigil hook stop"));
     }
 
     use super::*;

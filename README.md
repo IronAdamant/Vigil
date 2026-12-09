@@ -32,6 +32,9 @@ seconds:
 - **Was something left running after the work moved on?** Vigil points it
   out, so it does not sit there using up your computer.
 
+When jobs finish normally, Vigil stays quiet: it does not interrupt the
+assistant just to say that all is well.
+
 Vigil reports; the assistant decides: wait longer, keep it, check again
 later, or stop it. Vigil only stops a job when asked to. Before it does, it
 double-checks it has the right one, writes a note saying so, and confirms
@@ -88,8 +91,11 @@ new connection, and nobody holds the awaited file open for writing.
   nothing. A wait's own polling (under 10 % of a core) does not count, and a
   poll written into a script (by absolute path, or relative to the folder the
   command runs in) is read as one. A group sharing its output
-  with a busy child that left its process group is busy too. A process
-  stopped by a signal is named as stopped.
+  with a busy child that left its process group is busy too, and so is a
+  cargo whose last line says it is blocked waiting for another cargo's file
+  lock, while a cargo or rustc that may hold it works (when none does, the
+  check-in says the lock has no holder, or that the holder is idle too). A
+  process stopped by a signal is named as stopped.
 - **Asks** the main agent when a decision is due:
   - an agent waits on a group that has been idle for a full minute (the pair);
   - a group runs past the time the agent said it would take, and is idle;
@@ -143,17 +149,53 @@ only. In `~/.claude/settings.json`:
 
 The `Stop` hook holds the main agent back once when something is due a
 decision as it stops, with the check-in as the reason, and once when
-background tasks still run and no `vigil watch` does.
+background tasks still run and no `vigil watch` does. The `SubagentStop`
+hook holds a sub-agent back once when shells it started still run (unless
+it marked them with `vigil keep` or `vigil expect`), so it waits for them or
+kills them and then reports, instead of ending with its runs unfinished.
 
 On Windows, give the `PreToolUse` entry the matcher `Bash|PowerShell`:
 Claude Code has both shell tools there.
 
-The session start brief tells the main agent to run
-`vigil watch --session <id>` with `run_in_background` when it starts
-background work. The watcher is silent while things are busy and exits with
-the check-in as its output, which wakes the agent. The agent decides, then
-starts it again. While the agent is active and no watcher runs, the hooks
-add due check-ins to its context, at most once a minute.
+### The watcher
+
+Without the hook form below, the session start brief tells the main agent
+to run `vigil watch --session <id>` with `run_in_background` when it starts
+background work. The watcher is silent while things are busy and after they
+end cleanly, and exits with the check-in as its output when a decision is
+due, which wakes the agent. The agent decides, then starts it again. It
+does not exit when everything has ended: a background task cannot end
+without waking the agent, so it stays for the session and watches what comes
+next. While the agent is active and no watcher runs, the hooks add due
+check-ins to its context, at most once a minute.
+
+**The hook form** starts the watcher for the agent. Add two entries beside
+the ones above (merge them into the same `PostToolUse` and `Stop` lists):
+
+```json
+{
+  "hooks": {
+    "PostToolUse": [
+      { "matcher": "Bash|PowerShell|Monitor", "hooks": [{ "type": "command", "command": "vigil hook watch", "asyncRewake": true, "timeout": 86400 }] }
+    ],
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "vigil hook watch", "asyncRewake": true, "timeout": 86400 }] }
+    ]
+  }
+}
+```
+
+Claude Code runs an `asyncRewake` hook in the background and wakes the
+agent only when it exits with code 2. `vigil hook watch` runs while the
+session's background work runs, exits 0 in silence when it has all ended
+cleanly, and exits 2 with the check-in when something needs a decision. One
+runs per session; a later hook call that finds it running leaves at once.
+It ends itself five minutes before its one-day `timeout`, and if work it
+watches still runs then, it says so (a different `timeout` needs
+`vigil hook watch --for <duration>` a little under it). Where this form is
+in Claude Code's settings (`~/.claude/settings.json`, or the project's
+`.claude/settings.json` or `.claude/settings.local.json`), the hooks tell
+the agent that the watcher starts by itself instead of asking it to run one.
 
 Without hooks, `vigil scan` finds Claude Code task shells by their output
 files, and children they left behind. It also reports, as `unmarked`, an
@@ -191,6 +233,7 @@ vigil expect ID DURATION      vigil keep ID [--until DURATION]
 vigil snooze ID DURATION      vigil release ID
 vigil kill ID [--reason TEXT] [--unowned] [--json]
 vigil scan [--json]           vigil hook EVENT       vigil ready [--json]
+vigil hook watch [--for DURATION]
 vigil mcp
 ```
 
@@ -258,7 +301,12 @@ that made it (SPEC.md section 17). What differs from macOS:
   network activity is a new connection (SPEC.md sections 14 and 17).
 - In headless `claude -p` runs Claude Code kills background commands after
   10 minutes, `vigil watch` included; its notification wakes the agent,
-  which restarts it.
+  which restarts it. The hook form is ended when such a run ends.
+- Claude Code documents no upper bound for a hook's `timeout`. If it ends
+  the hook form's watcher sooner than its day, the watcher is gone without
+  a word, and the agent's next shell call or stop starts another.
+- Which cargo holds a lock cannot be read: any busy cargo or rustc of yours
+  keeps a cargo that waits on a lock from being reported.
 
 ## Development
 

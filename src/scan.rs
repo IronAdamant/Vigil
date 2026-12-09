@@ -67,7 +67,9 @@ fn excluded(ps: &[&ProcInfo]) -> bool {
                 // Windows path loses its backslashes.
                 let prog = a.first().map(|a0| crate::paths::file_name(a0).to_string());
                 let direct = prog.is_some_and(|n| n == "vigil" || n == "vigil.exe")
-                    && a.get(1).is_some_and(|w| w == "watch");
+                    && (a.get(1).is_some_and(|w| w == "watch")
+                        || (a.get(1).is_some_and(|w| w == "hook")
+                            && a.get(2).is_some_and(|w| w == "watch")));
                 direct || shell::runs_vigil_watch(&shell::unwrap_claude(&a))
             })
     })

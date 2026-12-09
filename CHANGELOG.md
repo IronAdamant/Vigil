@@ -2,6 +2,28 @@
 
 ## 0.1.0 (unreleased)
 
+From a live multi-agent project (SPEC.md section 17, 9 December 2026):
+
+- A clean finish wakes no one. `vigil watch` started by hand no longer ends
+  when everything it watched has ended; it stays for the session and ends
+  only with a check-in. Rule kills that succeeded go with the next check-in.
+- `vigil hook watch [--for DURATION]`: the watcher as an `asyncRewake`
+  hook on PostToolUse and Stop. Exit 0 in silence when all ended cleanly, 2
+  with the check-in (which wakes the agent at once) when a decision is due;
+  one per session; none from a sub-agent's hook call; it ends itself before
+  its hook's timeout and names what still runs unkept. README has the
+  settings entry.
+- Where the hook form is in Claude Code's settings, the session start line,
+  the PostToolUse nudge, the Stop hook and the check-ins no longer ask the
+  agent to start a watcher.
+- A cargo blocked waiting for another cargo's file lock is busy by proxy
+  while a cargo or rustc that may hold it works; otherwise the check-in says
+  the lock has no holder, or names the idle holder.
+- The SubagentStop hook holds a sub-agent back once while shells it started
+  still run, unless it kept them or gave them an expectation.
+- A finding is claimed with an exclusive create before it is told, so two
+  deliverers starting together tell it once.
+
 Housekeeping found on the first macOS run after the Windows work (SPEC.md
 section 17, 8 December 2026):
 
