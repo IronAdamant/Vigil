@@ -1617,10 +1617,11 @@ fn a_cargo_waiting_on_a_lock_is_busy_while_the_holder_works() {
         !out.contains("vigil: tlock"),
         "reported while the holder works:\n{out}"
     );
+    let state = e.state_of("tlock");
     assert!(
-        e.state_of("tlock").starts_with("busy"),
-        "{}",
-        e.state_of("tlock")
+        state.starts_with("busy"),
+        "{state}: {:?}",
+        vigil::model::Activity::load(&e.store(), "tlock")
     );
     end_group(h);
     let out = e.stale_until(40, |o| o.contains("waited-on-and-idle"));
