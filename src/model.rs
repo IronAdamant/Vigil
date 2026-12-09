@@ -224,6 +224,14 @@ pub struct Activity {
     /// What was told: `<kind>@<spell>` entries, and when.
     pub told: Vec<String>,
     pub told_at: u64,
+    /// The cargo lock its last output line says it waits for (`build
+    /// directory`, `package cache`), at the last sample; empty otherwise.
+    pub lock_wait: String,
+    /// The cargo and rustc processes outside the group that may hold that
+    /// lock, with their children (`pid:start_us:cpu_ns:io_bytes:name`).
+    pub lock_procs: Vec<String>,
+    /// When those processes were last seen busy; 0 if never.
+    pub lock_active: u64,
 }
 
 impl Activity {
@@ -251,6 +259,9 @@ impl Activity {
                 cpu_bp: u(&v, "cpu_bp"),
                 told: strs(&v, "told"),
                 told_at: u(&v, "told_at"),
+                lock_wait: s(&v, "lock_wait"),
+                lock_procs: strs(&v, "lock_procs"),
+                lock_active: u(&v, "lock_active"),
             },
             None => Activity {
                 id: id.to_string(),
@@ -285,6 +296,9 @@ impl Activity {
                 ("cpu_bp", Value::uint(self.cpu_bp)),
                 ("told", str_array(&self.told)),
                 ("told_at", Value::uint(self.told_at)),
+                ("lock_wait", Value::str(&self.lock_wait)),
+                ("lock_procs", str_array(&self.lock_procs)),
+                ("lock_active", Value::uint(self.lock_active)),
             ]),
         )
     }
@@ -305,6 +319,9 @@ pub struct Waiter {
     pub stopped_at: u64,
     /// Ids of the tasks it stopped with, still running.
     pub waiting_on: Vec<String>,
+    /// Of those, the sub-agents (`background_tasks` entries of type
+    /// `subagent`): their shells may start after the agent stopped.
+    pub subagents: Vec<String>,
     /// A foreground wait the agent is inside right now.
     pub in_wait_id: String,
     pub in_wait_command: String,
@@ -325,6 +342,7 @@ impl Waiter {
                 agent_type: s(&v, "agent_type"),
                 stopped_at: u(&v, "stopped_at"),
                 waiting_on: strs(&v, "waiting_on"),
+                subagents: strs(&v, "subagents"),
                 in_wait_id: s(&v, "in_wait_id"),
                 in_wait_command: s(&v, "in_wait_command"),
                 in_wait_since: u(&v, "in_wait_since"),
@@ -348,6 +366,7 @@ impl Waiter {
                 ("agent_type", Value::str(&self.agent_type)),
                 ("stopped_at", Value::uint(self.stopped_at)),
                 ("waiting_on", str_array(&self.waiting_on)),
+                ("subagents", str_array(&self.subagents)),
                 ("in_wait_id", Value::str(&self.in_wait_id)),
                 ("in_wait_command", Value::str(&self.in_wait_command)),
                 ("in_wait_since", Value::uint(self.in_wait_since)),

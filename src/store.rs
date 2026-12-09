@@ -91,6 +91,26 @@ impl Store {
         write_atomic(&p, v.to_json().as_bytes())
     }
 
+    /// Write the record only if there is none yet: `Ok(true)` when this
+    /// call made it, `Ok(false)` when it was already there. Two writers
+    /// racing for one record (the hook form's watcher and the Stop hook start
+    /// together) get one `true` between them.
+    pub fn create(&self, dir: &str, name: &str, v: &Value) -> io::Result<bool> {
+        use std::io::Write;
+        let p = self.path(dir, name)?;
+        if let Some(d) = p.parent() {
+            fs::create_dir_all(d)?;
+        }
+        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(mut f) => {
+                f.write_all(v.to_json().as_bytes())?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn remove(&self, dir: &str, name: &str) {
         if let Ok(p) = self.path(dir, name) {
             let _ = fs::remove_file(p);
@@ -197,6 +217,9 @@ mod tests {
         st.remove("groups", "abc");
         assert!(st.list("groups").is_empty());
         assert!(st.write("groups", "../x", &Value::Null).is_err());
+        // Only the first of two creates makes the record.
+        assert!(st.create("told", "k", &Value::Null).unwrap());
+        assert!(!st.create("told", "k", &Value::Null).unwrap());
         fs::remove_dir_all(dir).ok();
     }
 }

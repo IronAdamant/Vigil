@@ -303,7 +303,7 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
         a.last_signal = "start".into();
         a.idle_samples = 0;
     } else {
-        let signal = if output_grew {
+        let mut signal = if output_grew {
             Some("output")
         } else if cpu_busy {
             Some("cpu")
@@ -314,6 +314,41 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
         } else {
             None
         };
+        // A cargo that waits for another cargo's lock is quiet but not idle
+        // while the holder works (9 Dec: a build blocked on the build
+        // directory's lock was reported idle). Read only when it would
+        // otherwise be idle.
+        let last = if signal.is_none() {
+            last_output(g, &a, 1).pop()
+        } else {
+            None
+        };
+        let lock = last.as_deref().and_then(cargo_lock_wait);
+        match lock {
+            Some(what) => {
+                let entries: Vec<String> = lock_holders(g, snap)
+                    .iter()
+                    .map(|p| {
+                        let u = sys::usage(p.pid).unwrap_or_default();
+                        format!(
+                            "{}:{}:{}:{}:{}",
+                            p.pid, p.start_us, u.cpu_ns, u.disk_bytes, p.comm
+                        )
+                    })
+                    .collect();
+                let first_notice = a.lock_wait.is_empty();
+                if lock_busy(&a.lock_procs, &entries, window, first_notice) {
+                    a.lock_active = now;
+                    signal = Some(LOCK_SIGNAL);
+                }
+                a.lock_wait = what;
+                a.lock_procs = entries;
+            }
+            None => {
+                a.lock_wait.clear();
+                a.lock_procs.clear();
+            }
+        }
         match signal {
             Some(s) => {
                 a.last_active = now;
@@ -398,6 +433,138 @@ fn sleeping(members: &[&sys::ProcInfo]) -> (u64, String) {
         }
     }
     (until, args)
+}
+
+/// The signal recorded when a group waiting on a cargo lock is busy by proxy.
+pub const LOCK_SIGNAL: &str = "cargo lock holder busy";
+
+/// What a cargo waits for, from its last output line: `Blocking waiting for
+/// file lock on build directory` gives `build directory` (also `package
+/// cache`, `artifact directory` and the like). Colour codes are ignored.
+pub fn cargo_lock_wait(line: &str) -> Option<String> {
+    let mut plain = String::new();
+    let mut it = line.chars();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            // An escape sequence: up to its final letter.
+            for d in it.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    const SAYS: &str = "Blocking waiting for file lock on ";
+    let at = plain.find(SAYS)?;
+    let what = plain[at + SAYS.len()..].trim().trim_end_matches('.').trim();
+    Some(if what.is_empty() {
+        "a file".to_string()
+    } else {
+        what.to_string()
+    })
+}
+
+/// The programs that can hold a cargo lock: `cargo` and `rustc`, or the
+/// comma-separated names in `VIGIL_CARGO_NAMES` (tests: the cargo running
+/// the tests holds a lock of its own).
+fn lock_names() -> Vec<String> {
+    match std::env::var("VIGIL_CARGO_NAMES") {
+        Ok(v) if !v.trim().is_empty() => v
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => vec!["cargo".into(), "rustc".into()],
+    }
+}
+
+/// The user's cargo and rustc processes outside the group, and everything
+/// they started (build scripts, linkers, test binaries): what may hold the
+/// lock the group waits for, and the work done while holding it.
+fn lock_holders<'a>(g: &Group, snap: &'a Snapshot) -> Vec<&'a sys::ProcInfo> {
+    let names = lock_names();
+    let mut out: Vec<&sys::ProcInfo> = snap
+        .mine()
+        .filter(|p| p.pgid != g.pgid && names.iter().any(|n| p.comm.eq_ignore_ascii_case(n)))
+        .collect();
+    let mut i = 0;
+    while i < out.len() && out.len() < 512 {
+        let parent = out[i];
+        let children: Vec<&sys::ProcInfo> = snap
+            .mine()
+            .filter(|c| {
+                c.ppid == parent.pid
+                    && c.start_us >= parent.start_us
+                    && c.pgid != g.pgid
+                    && !out.iter().any(|q| q.pid == c.pid)
+            })
+            .collect();
+        out.extend(children);
+        i += 1;
+    }
+    out.sort_by_key(|p| p.pid);
+    out
+}
+
+/// Whether the lock's possible holders did work over the window: CPU over
+/// the 1 % floor or bytes over the trickle floor, against the last sample's
+/// counters (a process new since then counts all it used). When the wait is
+/// first noticed there is nothing to compare with, and a holder that exists
+/// is given the benefit of the doubt for one sample.
+fn lock_busy(before: &[String], now: &[String], window: u64, first_notice: bool) -> bool {
+    if now.is_empty() {
+        return false;
+    }
+    if first_notice {
+        return true;
+    }
+    if window == 0 {
+        return false;
+    }
+    let (mut cpu, mut io) = (0u64, 0u64);
+    for e in now {
+        let Some((pid, start, c, d)) = entry_parts(e) else {
+            continue;
+        };
+        match before
+            .iter()
+            .filter_map(|b| entry_parts(b))
+            .find(|(p, s, _, _)| *p == pid && *s == start)
+        {
+            Some((_, _, c0, d0)) => {
+                cpu += c.saturating_sub(c0);
+                io += d.saturating_sub(d0);
+            }
+            None => {
+                cpu += c;
+                io += d;
+            }
+        }
+    }
+    let cpu_bp = (cpu as u128 * 10_000 / (window as u128 * 1_000_000_000)) as u64;
+    cpu_bp >= CPU_FLOOR_BP || io > IO_FLOOR_BYTES_PER_SEC.saturating_mul(window)
+}
+
+/// `cargo 4120, rustc 4188` for the evidence: the lock's possible holders by
+/// name and pid, at most `n`, and how many more.
+pub fn lock_holder_names(a: &Activity, n: usize) -> String {
+    let named: Vec<String> = a
+        .lock_procs
+        .iter()
+        .filter_map(|e| {
+            let mut it = e.splitn(5, ':');
+            let pid = it.next()?;
+            let name = it.nth(3)?;
+            Some(format!("{name} {pid}"))
+        })
+        .collect();
+    let mut s = named.iter().take(n).cloned().collect::<Vec<_>>().join(", ");
+    if named.len() > n {
+        s.push_str(&format!(" and {} more", named.len() - n));
+    }
+    s
 }
 
 /// The last `n` lines of the group's output, from its task file or the
@@ -521,5 +688,53 @@ mod tests {
         let t = ",bytes_in,bytes_out,\ncurl.1,1000,10,\n,bytes_in,bytes_out,\ncurl.1,1500,10,\n";
         assert_eq!(super::parse_nettop(t), Some(500));
         assert_eq!(super::parse_nettop(",bytes_in,bytes_out,\n"), None);
+    }
+
+    #[test]
+    fn reads_cargo_lock_waits() {
+        use super::cargo_lock_wait as w;
+        assert_eq!(
+            w("    Blocking waiting for file lock on build directory").as_deref(),
+            Some("build directory")
+        );
+        assert_eq!(
+            w("\u{1b}[1m\u{1b}[36m    Blocking\u{1b}[0m waiting for file lock on package cache")
+                .as_deref(),
+            Some("package cache")
+        );
+        assert_eq!(
+            w("Blocking waiting for file lock on artifact directory.").as_deref(),
+            Some("artifact directory")
+        );
+        assert_eq!(w("   Compiling vigil v0.1.0"), None);
+        assert_eq!(w("waiting for file lock"), None);
+    }
+
+    #[test]
+    fn a_lock_holder_is_busy_by_its_work() {
+        use super::lock_busy;
+        let e = |pid: i32, cpu: u64, io: u64| format!("{pid}:7:{cpu}:{io}:cargo");
+        // Nobody can hold it: never busy, first notice or not.
+        assert!(!lock_busy(&[], &[], 30, true));
+        // A holder seen for the first time: given one sample.
+        assert!(lock_busy(&[], &[e(1, 0, 0)], 30, true));
+        // Against the last sample: a second of CPU in 30 s is over 1 %.
+        let before = [e(1, 5_000_000_000, 0)];
+        assert!(lock_busy(&before, &[e(1, 6_000_000_000, 0)], 30, false));
+        assert!(!lock_busy(&before, &[e(1, 5_000_000_000, 0)], 30, false));
+        // A child started since (a rustc) counts all it used.
+        assert!(lock_busy(
+            &before,
+            &[e(1, 5_000_000_000, 0), e(2, 900_000_000, 0)],
+            30,
+            false
+        ));
+        // Bytes over the trickle floor count too.
+        assert!(lock_busy(
+            &before,
+            &[e(1, 5_000_000_000, 1 << 20)],
+            30,
+            false
+        ));
     }
 }

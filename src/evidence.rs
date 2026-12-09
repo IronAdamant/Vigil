@@ -52,6 +52,39 @@ fn signal_name(s: &str) -> &str {
     }
 }
 
+/// What a group that waits for a cargo lock waits on, for the evidence:
+/// nobody, or holders that are idle too (9 Dec). `None` when it does not
+/// wait for one, or while a holder works (then it is busy by proxy).
+pub fn lock_note(a: &Activity, now: u64) -> Option<String> {
+    if a.lock_wait.is_empty() {
+        return None;
+    }
+    let what = &a.lock_wait;
+    if a.lock_procs.is_empty() {
+        return Some(format!(
+            "waits on a cargo lock nobody holds: its last line says it is blocked waiting for the file lock on {what}, and no other cargo or rustc process of yours is running"
+        ));
+    }
+    if a.idle_samples == 0 && a.lock_active > 0 && a.lock_active == a.last_active {
+        return Some(format!(
+            "busy by proxy: it waits for the cargo lock on {what}, and a cargo or rustc that may hold it is working ({})",
+            activity::lock_holder_names(a, 4)
+        ));
+    }
+    let since = if a.lock_active > 0 {
+        format!(
+            "last busy {} ago",
+            fmt_duration(now.saturating_sub(a.lock_active))
+        )
+    } else {
+        "not seen busy".to_string()
+    };
+    Some(format!(
+        "waits on a cargo lock whose holder is idle too: it is blocked waiting for the file lock on {what}, and the cargo and rustc processes that may hold it are idle ({since}): {}",
+        activity::lock_holder_names(a, 4)
+    ))
+}
+
 pub fn hint(g: &Group, a: &Activity, last: &[String]) -> Option<String> {
     let cmd = g.command.to_lowercase();
     let out = last.join("\n").to_lowercase();
@@ -60,6 +93,13 @@ pub fn hint(g: &Group, a: &Activity, last: &[String]) -> Option<String> {
             "process {} is stopped by a signal (SIGSTOP or ctrl-Z) and will not go on by itself: send it SIGCONT if it should, otherwise kill it",
             a.stopped.join(", ")
         ));
+    }
+    if !a.lock_wait.is_empty() {
+        return Some(if a.lock_procs.is_empty() {
+            "it is not stuck on its own work: nothing visible holds the lock it waits for (a process of another user, or under another name, may); find the holder, or kill this one and run it again".into()
+        } else {
+            "it is not stuck on its own work: it goes on when the cargo holding the lock ends; decide on that one first (a build or test stuck in its turn), and do not rerun this one beside it".into()
+        });
     }
     if final_summary(&out, !a.listening.is_empty()) {
         let words = crate::shell::tokens(&cmd);
@@ -230,6 +270,10 @@ pub fn block(f: &Finding, now: u64) -> String {
     if a.output_unlinked {
         notes.push("its output file was deleted: nobody can read it");
     }
+    let lock = lock_note(a, now).unwrap_or_default();
+    if !lock.is_empty() {
+        notes.push(&lock);
+    }
     if !notes.is_empty() {
         s.push_str(&format!("  note:      {}\n", notes.join("; ")));
     }
@@ -259,8 +303,17 @@ pub fn block(f: &Finding, now: u64) -> String {
     s
 }
 
+/// How the main agent's watcher is started: by the agent, with
+/// `vigil watch` in the background, or by the hook form (`vigil hook
+/// watch`, SPEC.md section 10), which starts it again by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Watcher {
+    ByHand,
+    ByHook,
+}
+
 /// The whole check-in text for several findings.
-pub fn checkin(findings: &[Finding], session: Option<&str>, now: u64) -> String {
+pub fn checkin(findings: &[Finding], session: Option<&str>, now: u64, w: Watcher) -> String {
     let mut s = String::new();
     s.push_str(&format!(
         "vigil check-in: {} finding{} for the main agent to decide.\n\n",
@@ -271,11 +324,14 @@ pub fn checkin(findings: &[Finding], session: Option<&str>, now: u64) -> String 
         s.push_str(&block(f, now));
         s.push('\n');
     }
-    match session {
-        Some(id) => s.push_str(&format!(
+    match (session, w) {
+        (Some(_), Watcher::ByHook) => s.push_str(
+            "Decide each one. Vigil's watcher starts again by itself at your next shell call or stop; do not start `vigil watch` yourself.\n",
+        ),
+        (Some(id), Watcher::ByHand) => s.push_str(&format!(
             "Decide each one, then start `vigil watch --session {id}` again with run_in_background, so you are told about the next one.\n"
         )),
-        None => s.push_str("Decide each one with the commands above.\n"),
+        (None, _) => s.push_str("Decide each one with the commands above.\n"),
     }
     s
 }
