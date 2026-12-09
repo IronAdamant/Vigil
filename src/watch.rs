@@ -1,8 +1,10 @@
 //! `vigil watch` (SPEC.md section 10): run by the main agent as a background
-//! task. Silent while everything is busy; exits with the check-in as its
-//! output when one is due, so Claude Code's completion notification wakes the
-//! agent with it. Also applies the section 9 rule (kill what an ended session
-//! left running for an hour, unless kept) and prunes old records (section 13).
+//! task, or by Claude Code as an `asyncRewake` hook (`vigil hook watch`).
+//! Silent while everything is busy and after a clean finish; ends with the
+//! check-in when one is due, so Claude Code's completion notification (or
+//! the hook's exit code 2) wakes the agent with it. Also applies the section
+//! 9 rule (kill what an ended session left running for an hour, unless
+//! kept) and prunes old records (section 13).
 
 use crate::activity;
 use crate::detect::{self, Scope};

@@ -91,8 +91,72 @@ impl Env {
             .env("CLAUDE_PID", std::process::id().to_string())
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            // Claude Code's settings are this scenario's own (empty unless
+            // it writes them): the machine's must not decide whether the
+            // hook form is installed.
+            .env("CLAUDE_CONFIG_DIR", self.config_dir())
+            .env_remove("CLAUDE_PROJECT_DIR")
+            // What can hold a cargo lock: this scenario's stand-in only, not
+            // the cargo that runs the tests or the machine's other builds.
+            .env("VIGIL_CARGO_NAMES", self.holder_name())
             .current_dir(&self.dir);
         c
+    }
+
+    /// The folder this scenario's Claude Code settings live in.
+    fn config_dir(&self) -> PathBuf {
+        self.dir.parent().unwrap().join("claude-config")
+    }
+
+    /// The program name that stands in for cargo in this scenario (at most
+    /// 16 characters: macOS keeps no more of a process's name).
+    fn holder_name(&self) -> String {
+        format!("hold-{}", self.sid.trim_start_matches("sess-"))
+    }
+
+    /// Install the hook form of the watcher in this scenario's settings.
+    fn install_hook_form(&self) {
+        std::fs::create_dir_all(self.config_dir()).unwrap();
+        std::fs::write(self.config_dir().join("settings.json"), HOOK_FORM_SETTINGS).unwrap();
+    }
+
+    /// Start `vigil hook watch` as Claude Code starts an `asyncRewake` hook,
+    /// with `input` on its standard input.
+    fn hook_watch(&self, args: &[&str], input: &str) -> Child {
+        let mut c = self.cmd();
+        c.args(["hook", "watch"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = c.spawn().unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child
+    }
+
+    /// Start a copy of fixture `fixture` under this scenario's cargo
+    /// stand-in name, in a process group of its own (not a task).
+    fn holder(&mut self, fixture: &str) -> Child {
+        let bin = self.dir.parent().unwrap().join("holderbin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join(self.holder_name());
+        std::fs::copy(bin_dir().join(fixture), &exe).unwrap();
+        let child = Command::new(&exe)
+            .current_dir(&self.dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        self.pgids.push(child.id() as i32);
+        child
     }
 
     fn vigil(&self, args: &[&str]) -> (i32, String, String) {
@@ -105,6 +169,12 @@ impl Env {
     }
 
     fn hook(&self, event: &str, input: &str) -> String {
+        self.hook_raw(event, input)
+    }
+
+    /// A hook call whose output may be `{}` (a sub-agent's calls say
+    /// nothing); `hook` is the same here, for parity with Windows.
+    fn hook_raw(&self, event: &str, input: &str) -> String {
         let mut c = self.cmd();
         c.args(["hook", event])
             .stdin(Stdio::piped())
@@ -146,8 +216,18 @@ impl Env {
         self.task_env(task, script, &[])
     }
 
+    /// `task` started by sub-agent `agent` (an id; its type is
+    /// `general-purpose`).
+    fn sub_task(&mut self, task: &str, script: &str, agent: &str) -> Child {
+        self.task_by(task, script, &[], agent)
+    }
+
     /// `task`, with variables in the task's environment.
     fn task_env(&mut self, task: &str, script: &str, env: &[(&str, &str)]) -> Child {
+        self.task_by(task, script, env, "")
+    }
+
+    fn task_by(&mut self, task: &str, script: &str, env: &[(&str, &str)], agent: &str) -> Child {
         let out = self.output_path(task);
         let f = std::fs::File::create(&out).unwrap();
         let child = Command::new("/bin/sh")
@@ -163,16 +243,26 @@ impl Env {
             .spawn()
             .unwrap();
         self.pgids.push(child.id() as i32);
-        self.registered(task, script);
+        self.registered_by(task, script, agent);
         child
     }
 
     /// The PostToolUse hook of a background Bash call that started
     /// `script` as `task`.
     fn registered(&self, task: &str, script: &str) {
+        self.registered_by(task, script, "")
+    }
+
+    /// `registered`, for a call of sub-agent `agent` (none when empty).
+    fn registered_by(&self, task: &str, script: &str, agent: &str) {
         let out = self.output_path(task);
+        let who = if agent.is_empty() {
+            String::new()
+        } else {
+            format!(",\"agent_id\":\"{agent}\",\"agent_type\":\"general-purpose\"")
+        };
         let rest = format!(
-            ",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-{task}\",\"tool_input\":{{\"command\":{},\"description\":\"{task} fixture\",\"run_in_background\":true}},\"tool_response\":{{\"backgroundTaskId\":\"{task}\",\"backgroundOutputPath\":\"{}\"}}",
+            "{who},\"tool_name\":\"Bash\",\"tool_use_id\":\"tu-{task}\",\"tool_input\":{{\"command\":{},\"description\":\"{task} fixture\",\"run_in_background\":true}},\"tool_response\":{{\"backgroundTaskId\":\"{task}\",\"backgroundOutputPath\":\"{}\"}}",
             json_str(script),
             out.display()
         );
@@ -298,6 +388,63 @@ fn shell_shows_env(pid: i32) -> bool {
 fn reap(mut c: Child) {
     let _ = c.kill();
     let _ = c.wait();
+}
+
+/// The hook form in Claude Code's settings, as one command line.
+const HOOK_FORM_SETTINGS: &str = r#"{
+  "hooks": {
+    "PostToolUse": [{ "matcher": "Bash|Monitor", "hooks": [{ "type": "command", "command": "vigil hook watch", "asyncRewake": true, "timeout": 86400 }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "vigil hook watch", "asyncRewake": true, "timeout": 86400 }] }]
+  }
+}"#;
+
+/// Wait up to `secs` for a child to end: its exit code, standard output and
+/// standard error. Ended and failed if it is still running then.
+fn finish(mut c: Child, secs: u64) -> (i32, String, String) {
+    use std::io::Read;
+    // Read while it runs: a pipe that fills would hold it up.
+    let drain = |r: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_string(&mut s);
+            }
+            s
+        })
+    };
+    let out = drain(c.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
+    let err = drain(c.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>));
+    let end = Instant::now() + Duration::from_secs(secs);
+    let status = loop {
+        if let Some(s) = c.try_wait().unwrap() {
+            break s;
+        }
+        if Instant::now() >= end {
+            reap(c);
+            panic!("still running after {secs} s");
+        }
+        pause(200);
+    };
+    (
+        status.code().unwrap_or(-1),
+        out.join().unwrap(),
+        err.join().unwrap(),
+    )
+}
+
+/// End a process and its group (a holder).
+fn end_group(c: Child) {
+    let _ = vigil::sys::signal_group(c.id() as i32, vigil::sys::SIGKILL);
+    reap(c);
+}
+
+/// Wait up to `secs` for a task shell to end by itself.
+fn reap_after(mut c: Child, secs: u64) {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while c.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "the task did not end");
+        pause(200);
+    }
 }
 
 // Busy means silent.
@@ -1286,4 +1433,213 @@ fn a_wait_told_as_cannot_arrive_is_not_told_again_as_idle() {
     let stop = e.hook("stop", &e.base_json("Stop", rest));
     assert!(!stop.contains("waited-on-and-idle"), "told again: {stop}");
     reap(w);
+}
+
+// Started by hand, the watcher does not end when everything it watched has
+// ended cleanly: its end would wake the agent for nothing (9 Dec, six times
+// in a day). It stays, and tells about the session's next work.
+#[test]
+fn a_hand_started_watcher_stays_after_a_clean_finish() {
+    let mut e = Env::new("handstays");
+    let short = e.task("tshort", "sleep 2");
+    e.main_waits_on(&["tshort"]);
+    let mut w = e
+        .cmd()
+        .args(["watch", "--session", &e.sid])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    reap_after(short, 10);
+    let prompt = ",\"prompt\":\"<task-notification><task-id>tshort</task-id><status>completed</status></task-notification>\"";
+    e.hook("prompt-submit", &e.base_json("UserPromptSubmit", prompt));
+    // Before 9 Dec it ended two rounds after the last task did.
+    pause(6000);
+    assert!(
+        w.try_wait().unwrap().is_none(),
+        "the watcher ended after a clean finish"
+    );
+    // The same watcher tells about what comes next.
+    let idle = e.task("tnext", &fx("stubborn"));
+    e.main_waits_on(&["tnext"]);
+    let (code, out, _) = finish(w, 40);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("vigil check-in"), "{out}");
+    assert!(out.contains("tnext"), "{out}");
+    reap(idle);
+}
+
+// The hook form's watcher ends in silence when all it watched ended
+// cleanly: exit 0, nothing said, nobody woken.
+#[test]
+fn the_hook_form_watcher_ends_in_silence_after_a_clean_finish() {
+    let mut e = Env::new("hookquiet");
+    let short = e.task("tshort", "sleep 2");
+    let w = e.hook_watch(&[], &e.base_json("PostToolUse", ""));
+    reap_after(short, 10);
+    let (code, out, err) = finish(w, 60);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(out.trim(), "", "{out}");
+    assert_eq!(err.trim(), "", "{err}");
+}
+
+// The hook form's watcher wakes the agent (exit 2, the check-in on standard
+// error) when a decision is due. One runs per session: a second hook call
+// leaves at once in silence, and a sub-agent's hook call starts none.
+#[test]
+fn the_hook_form_watcher_wakes_the_agent_with_a_check_in() {
+    let mut e = Env::new("hookwake");
+    e.install_hook_form();
+    let c = e.task("tidle", &fx("stubborn"));
+    let w = e.hook_watch(&[], &e.base_json("PostToolUse", ""));
+    pause(1500);
+    let second = e.hook_watch(&[], &e.base_json("Stop", ""));
+    let (code, out, err) = finish(second, 10);
+    assert_eq!((code, out.trim(), err.trim()), (0, "", ""));
+    let sub = e.hook_watch(
+        &[],
+        &e.base_json(
+            "PostToolUse",
+            ",\"agent_id\":\"a1\",\"agent_type\":\"general-purpose\"",
+        ),
+    );
+    let (code, out, err) = finish(sub, 10);
+    assert_eq!((code, out.trim(), err.trim()), (0, "", ""));
+    e.main_waits_on(&["tidle"]);
+    let (code, out, err) = finish(w, 60);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("vigil check-in"), "{err}");
+    assert!(err.contains("tidle"), "{err}");
+    assert!(err.contains("starts again by itself"), "{err}");
+    assert!(!err.contains("vigil watch --session"), "{err}");
+    reap(c);
+}
+
+// The hook form's watcher runs no longer than its hook may. When its time
+// is up it names what still runs unkept (nothing watches it while the agent
+// is quiet), and says nothing when all that runs is kept.
+#[test]
+fn the_hook_form_watcher_speaks_when_its_time_is_up() {
+    let mut e = Env::new("hookbudget");
+    let c = e.task("tlong", &fx("busy"));
+    let w = e.hook_watch(&["--for", "3"], &e.base_json("Stop", ""));
+    let (code, out, err) = finish(w, 30);
+    assert_eq!(code, 2, "{out}{err}");
+    assert!(err.contains("as long as its hook may"), "{err}");
+    assert!(err.contains("tlong"), "{err}");
+    e.vigil(&["keep", "tlong"]);
+    let w = e.hook_watch(&["--for", "3"], &e.base_json("Stop", ""));
+    let (code, out, err) = finish(w, 30);
+    assert_eq!((code, out.trim(), err.trim()), (0, "", ""));
+    reap(c);
+}
+
+// With the hook form installed the agent is not told to start a watcher:
+// the session start line says it starts by itself, and stopping beside
+// running work is not held back to ask for one.
+#[test]
+fn with_the_hook_form_the_agent_is_not_asked_to_start_a_watcher() {
+    let mut e = Env::new("hookform");
+    e.install_hook_form();
+    let start = e.hook("session-start", &e.base_json("SessionStart", ""));
+    assert!(start.contains("starts by itself"), "{start}");
+    assert!(!start.contains("with run_in_background"), "{start}");
+    let c = e.task("tbusy", &fx("busy"));
+    let rest = ",\"background_tasks\":[{\"id\":\"tbusy\",\"status\":\"running\"}]";
+    let stop = e.hook("stop", &e.base_json("Stop", rest));
+    assert_eq!(stop.trim(), "{}", "{stop}");
+    reap(c);
+}
+
+// A sub-agent that stops while shells it started still run is held back
+// once, with them named; not again for the same shells, not when the stop
+// follows a stop hook's block, and not for shells it kept or gave an
+// expectation.
+#[test]
+fn a_sub_agent_is_held_back_once_while_its_shells_run() {
+    let mut e = Env::new("subhold");
+    let a = e.sub_task("tsub1", &fx("busy"), "a7");
+    e.samples(1);
+    let stop = |e: &Env, active: bool| {
+        let rest = format!(
+            ",\"agent_id\":\"a7\",\"agent_type\":\"general-purpose\",\"stop_hook_active\":{active},\"background_tasks\":[]"
+        );
+        e.hook_raw("subagent-stop", &e.base_json("SubagentStop", &rest))
+    };
+    let first = stop(&e, false);
+    assert!(first.contains("\"decision\":\"block\""), "{first}");
+    assert!(first.contains("tsub1"), "{first}");
+    assert!(first.contains("one blocking call"), "{first}");
+    assert_eq!(stop(&e, false).trim(), "{}", "said once");
+    let b = e.sub_task("tsub2", &fx("busy"), "a7");
+    e.samples(1);
+    assert_eq!(stop(&e, true).trim(), "{}", "after a block it may stop");
+    let again = stop(&e, false);
+    assert!(again.contains("tsub2"), "{again}");
+    // Another agent's stop is not held for them.
+    let other = e.hook_raw(
+        "subagent-stop",
+        &e.base_json(
+            "SubagentStop",
+            ",\"agent_id\":\"a8\",\"agent_type\":\"general-purpose\",\"stop_hook_active\":false",
+        ),
+    );
+    assert_eq!(other.trim(), "{}", "{other}");
+    // Kept, or given an expectation: the agent meant them to run on.
+    let c = e.sub_task("tsub3", &fx("busy"), "a7");
+    e.samples(1);
+    e.vigil(&["keep", "tsub1"]);
+    e.vigil(&["keep", "tsub2"]);
+    e.vigil(&["expect", "tsub3", "10m"]);
+    assert_eq!(stop(&e, false).trim(), "{}");
+    reap(a);
+    reap(b);
+    reap(c);
+}
+
+// A cargo waiting for another cargo's lock is busy while the holder works,
+// and when no process can hold the lock the check-in says exactly that.
+#[test]
+fn a_cargo_waiting_on_a_lock_is_busy_while_the_holder_works() {
+    let mut e = Env::new("lkbusy");
+    let h = e.holder("spin");
+    let c = e.task(
+        "tlock",
+        "echo '    Blocking waiting for file lock on build directory' >&2; sleep 600",
+    );
+    e.main_waits_on(&["tlock"]);
+    e.samples(5);
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(
+        !out.contains("vigil: tlock"),
+        "reported while the holder works:\n{out}"
+    );
+    assert!(
+        e.state_of("tlock").starts_with("busy"),
+        "{}",
+        e.state_of("tlock")
+    );
+    end_group(h);
+    let out = e.stale_until(40, |o| o.contains("waited-on-and-idle"));
+    assert!(out.contains("waits on a cargo lock nobody holds"), "{out}");
+    assert!(out.contains("build directory"), "{out}");
+    reap(c);
+}
+
+// A cargo waiting for a lock whose possible holder is idle too: the
+// check-in names the holder and says it is idle.
+#[test]
+fn a_cargo_waiting_on_an_idle_lock_holder_is_reported_with_it() {
+    let mut e = Env::new("lkidle");
+    let h = e.holder("stubborn");
+    let c = e.task(
+        "tlock",
+        "echo '    Blocking waiting for file lock on package cache' >&2; sleep 600",
+    );
+    e.main_waits_on(&["tlock"]);
+    let out = e.stale_until(40, |o| o.contains("waited-on-and-idle"));
+    assert!(out.contains("whose holder is idle too"), "{out}");
+    assert!(out.contains(&e.holder_name()), "{out}");
+    assert!(out.contains("package cache"), "{out}");
+    end_group(h);
+    reap(c);
 }
