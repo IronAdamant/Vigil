@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-10)
 
 From a live multi-agent project (SPEC.md section 17, 9 December 2026):
 
