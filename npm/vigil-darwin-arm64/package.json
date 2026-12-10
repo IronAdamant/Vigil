@@ -1,0 +1,23 @@
+{
+  "name": "@iron_adamant/vigil-darwin-arm64",
+  "version": "0.1.0",
+  "description": "Platform binaries for Vigil. Populated by the GitHub Release workflow; not published from a pull request.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/IronAdamant/Vigil.git",
+    "directory": "npm/vigil-darwin-arm64"
+  },
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "arm64"
+  ],
+  "files": [
+    "vigil",
+    "vigil-mcp",
+    "vigil.exe",
+    "vigil-mcp.exe"
+  ]
+}
