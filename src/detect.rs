@@ -42,8 +42,91 @@ pub const LEFTOVER_FIRST_SAMPLES: u64 = 10;
 /// group of its session is busy and may be its producer, then reported with
 /// that said (8 Dec: one long busy task hid a dead wait for good).
 pub const CANNOT_HOLD_SAMPLES: u64 = 10;
+/// A wait younger than this many sample periods (three minutes at the real
+/// period) is never reported as one that cannot complete (11 Dec: a lane
+/// agent's wait for its own batch's summary file was called cannot-arrive at
+/// 11 s and at 1m07s while the batch compiled).
+pub const CANNOT_MIN_AGE_SAMPLES: u64 = 6;
 /// Groups of an ended session are killed this long after it ended (section 9).
 pub const SESSION_ENDED_KILL_SECS: u64 = 60 * 60;
+/// How long a remote watcher (`gh run watch`, `gh pr checks --watch`) is
+/// counted busy, by default: what it waits for runs on another machine.
+pub const REMOTE_WATCH_LIMIT_SECS: u64 = 2 * 3600;
+
+/// A duration setting from the environment (`90`, `3m`, `1h30m`), else
+/// `default`.
+fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| crate::model::parse_duration(&v))
+        .unwrap_or(default)
+}
+
+/// The youngest a wait can be and still be reported as cannot-arrive:
+/// `VIGIL_CANNOT_ARRIVE_AFTER`, else `CANNOT_MIN_AGE_SAMPLES` periods.
+pub fn cannot_min_age() -> u64 {
+    setting(
+        "VIGIL_CANNOT_ARRIVE_AFTER",
+        CANNOT_MIN_AGE_SAMPLES * activity::sample_secs(),
+    )
+}
+
+/// How long a remote watcher is counted busy: `VIGIL_REMOTE_WATCH_LIMIT`,
+/// else `REMOTE_WATCH_LIMIT_SECS`.
+pub fn remote_watch_limit() -> u64 {
+    setting("VIGIL_REMOTE_WATCH_LIMIT", REMOTE_WATCH_LIMIT_SECS)
+}
+
+/// Why a group that reads idle is counted busy all the same, if it is: a
+/// wait whose owner has another live task (that task may be its producer),
+/// or a remote watcher inside its limit. Shown in `vigil list` after
+/// "busy, ".
+pub fn held_busy(st: &Store, all: &[Group], g: &Group, now: u64) -> Option<String> {
+    if let Some(what) = shell::remote_watch(&g.command) {
+        if now.saturating_sub(g.registered) < remote_watch_limit() {
+            return Some(format!("remote watcher ({what})"));
+        }
+    }
+    let wait = g.kind == "monitor" || shell::is_wait_at(&g.command, &g.project);
+    if wait {
+        if let Some(id) = owner_task(st, all, g, now) {
+            return Some(format!("beside {id}"));
+        }
+    }
+    None
+}
+
+/// Another live task of the wait's owner, which may be what it waits for:
+/// the tasks that same agent started, the main agent's as a sub-agent's
+/// (11 Dec: a lane agent started a batch in the background, then waited for
+/// the summary file the batch writes as its last step, and the wait was
+/// reported as one that cannot complete while the batch compiled). Not the
+/// tasks of other agents: in a session of nine sub-agents one of them is
+/// always running, and a dead wait of the main agent would be hidden for
+/// hours (8 Dec, "stale processes should be made noisy"). Across owners the
+/// busy neighbour's hold applies (`cannot_arrive_for`). A wait whose owner
+/// is not known is held by nothing. Monitors and other waits are not
+/// producers, unless a wait is working (its CPU or bytes counted). A task
+/// whose processes were never found within the grace is not live.
+pub fn owner_task(st: &Store, all: &[Group], g: &Group, now: u64) -> Option<String> {
+    if g.session.is_empty() || g.agent.is_empty() {
+        return None;
+    }
+    all.iter()
+        .filter(|o| o.id != g.id && o.session == g.session && o.kind == "shell" && o.owned())
+        .filter(|o| o.agent == g.agent)
+        .find(|o| {
+            let a = Activity::load(st, &o.id);
+            if a.gone_at > 0 {
+                return false;
+            }
+            if a.sampled_at == 0 {
+                return now.saturating_sub(o.registered) < RESOLVE_GRACE_SECS;
+            }
+            !shell::is_wait_at(&o.command, &o.project) || a.idle_samples == 0
+        })
+        .map(|o| o.id.clone())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -57,6 +140,8 @@ pub enum Kind {
     Leftover,
     /// Still running from a session that has ended.
     PreviousSession,
+    /// A sub-agent starts short waits again and again (`poll`).
+    Polling,
     /// Idle, not yet due a check-in (shown by `vigil stale` and `show`).
     Idle,
     /// Busy (shown by `vigil show` only).
@@ -71,6 +156,7 @@ impl Kind {
             Kind::PastExpected => "past-expected-and-idle",
             Kind::Leftover => "leftover-review",
             Kind::PreviousSession => "previous-session",
+            Kind::Polling => "polling",
             Kind::Idle => "idle",
             Kind::Busy => "busy",
         }
@@ -248,10 +334,14 @@ pub fn others_busy(st: &Store, g: &Group) -> bool {
 /// for two sample periods, and no other group of its session is busy
 /// (adversarial run, 6 Dec: an append-only producer was taken for dead).
 pub fn cannot_arrive_for(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Option<String> {
+    if now.saturating_sub(g.registered) < cannot_min_age() {
+        return None;
+    }
+    if owner_task(st, &Group::all(st), g, now).is_some() {
+        return None; // busy until its owner's other task ends
+    }
     let busy = others_busy(st, g);
-    if busy
-        && Activity::load(st, &g.id).idle_for(now) < CANNOT_HOLD_SAMPLES * activity::sample_secs()
-    {
+    if busy && quiet_for(st, g, now) < CANNOT_HOLD_SAMPLES * activity::sample_secs() {
         return None;
     }
     // Variables in the wait's file names are read from a member of the
@@ -298,6 +388,19 @@ pub fn cannot_arrive_for(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Op
     } else {
         why
     })
+}
+
+/// How long a wait has gone without activity of its own. A Monitor is never
+/// sampled, so its clock is its age: read as the idle clock, which starts at
+/// 0 for an unsampled record, it was decades and the busy neighbour's hold
+/// never applied to a Monitor (11 Dec).
+fn quiet_for(st: &Store, g: &Group, now: u64) -> u64 {
+    let a = Activity::load(st, &g.id);
+    if g.kind == "monitor" || a.sampled_at == 0 {
+        now.saturating_sub(g.registered)
+    } else {
+        a.idle_for(now)
+    }
 }
 
 /// Whether the OS shows this process's environment: one with no `PATH` is
@@ -481,7 +584,8 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         .as_ref()
         .and_then(|s| Session::load(st, s))
         .map(|s| s.project);
-    for g in Group::all(st) {
+    let all = Group::all(st);
+    for g in all.iter().cloned() {
         let a = Activity::load(st, &g.id);
         if g.kind == "monitor" {
             // A Monitor is a waiter: judged on what it waits for, until its
@@ -542,7 +646,21 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         {
             continue;
         }
-        let waiters = waiters_of(st, &g);
+        // The task has ended: Claude Code's exit line closes its output, or
+        // its notification came. Nobody waits on it any more; what it
+        // started and left running can only be a leftover (11 Dec: a
+        // sub-agent's task that had exited with code 0 was brought to the
+        // lead as waited on and idle).
+        let ended = activity::exit_code(&g)
+            .map(|c| format!("its shell exited with code {c}"))
+            .or_else(|| {
+                (!g.finished.is_empty()).then(|| format!("Claude Code reported it {}", g.finished))
+            });
+        let waiters = if ended.is_some() {
+            Vec::new()
+        } else {
+            waiters_of(st, &g)
+        };
         let mk = |kind: Kind, reason: String, key: String| Finding {
             kind,
             group: g.clone(),
@@ -573,8 +691,15 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
             continue;
         }
 
+        // A wait beside its owner's other live task, or a remote watcher
+        // inside its limit: busy, whatever its own signals say.
+        if ended.is_none() && held_busy(st, &all, &g, now).is_some() {
+            continue;
+        }
         // The waiting group's own command cannot complete.
-        if let Some(snap) = snap.filter(|_| shell::is_wait_at(&g.command, &g.project)) {
+        if let Some(snap) =
+            snap.filter(|_| ended.is_none() && shell::is_wait_at(&g.command, &g.project))
+        {
             if let Some(why) = cannot_arrive_for(st, &g, snap, now) {
                 let key = format!("cannot@{}", g.id);
                 if scope.include_told || !told(st, &key) {
@@ -596,6 +721,15 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
 
         let running = now.saturating_sub(g.registered);
         let server = !a.listening.is_empty();
+        // A remote watcher reaches these rules only past its limit.
+        let remote = shell::remote_watch(&g.command)
+            .map(|w| {
+                format!(
+                    "; it watches something on another machine ({w}) and has run past the {} Vigil counts such a watcher busy",
+                    fmt_duration(remote_watch_limit())
+                )
+            })
+            .unwrap_or_default();
         if !waiters.is_empty() {
             let due = if d.expect_secs > 0 {
                 running >= d.expect_secs && idle_enough(&a, now)
@@ -607,26 +741,30 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
                 if scope.include_told || !told(st, &key) {
                     let why = if d.expect_secs > 0 {
                         format!(
-                            "running {}, past the {} you expected, and idle {}",
+                            "running {}, past the {} you expected, and idle {}{remote}",
                             fmt_duration(running),
                             fmt_duration(d.expect_secs),
                             fmt_duration(a.idle_for(now))
                         )
                     } else {
-                        format!("waited on, and idle {}", fmt_duration(a.idle_for(now)))
+                        format!(
+                            "waited on, and idle {}{remote}",
+                            fmt_duration(a.idle_for(now))
+                        )
                     };
                     out.push(mk(Kind::PairIdle, why, key));
                 }
             }
             continue;
         }
-        if d.expect_secs > 0 && running >= d.expect_secs && idle_enough(&a, now) {
+        if ended.is_none() && d.expect_secs > 0 && running >= d.expect_secs && idle_enough(&a, now)
+        {
             let key = format!("idle@{}@{}@{}", g.id, a.last_active, d.expect_secs);
             if scope.include_told || !told(st, &key) {
                 out.push(mk(
                     Kind::PastExpected,
                     format!(
-                        "running {}, past the {} you expected, and idle {}",
+                        "running {}, past the {} you expected, and idle {}{remote}",
                         fmt_duration(running),
                         fmt_duration(d.expect_secs),
                         fmt_duration(a.idle_for(now))
@@ -653,15 +791,22 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
             if scope.include_told || !told(st, &key) {
                 out.push(mk(
                     Kind::Leftover,
-                    format!(
-                        "nobody is waiting on it and it has been idle {}",
-                        fmt_duration(idle)
-                    ),
+                    match &ended {
+                        Some(e) => format!(
+                            "{e}, and what it started still runs: nobody is waiting on it and it has been idle {}",
+                            fmt_duration(idle)
+                        ),
+                        None => format!(
+                            "nobody is waiting on it and it has been idle {}{remote}",
+                            fmt_duration(idle)
+                        ),
+                    },
                     key,
                 ));
             }
         }
     }
+    out.extend(crate::poll::findings(st, scope));
     out.sort_by_key(|f| (f.kind as u8, f.group.registered));
     out
 }

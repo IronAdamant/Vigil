@@ -169,7 +169,7 @@ pub fn prune(st: &Store, now: u64) {
             let _ = std::fs::remove_file(st.file(&format!("watch/{}.lock", s.id)));
         }
     }
-    for dir in ["told", "throttle", "pending"] {
+    for dir in ["told", "throttle", "pending", "polls"] {
         for name in st.list(dir) {
             let at = st.read(dir, &name).map(|v| store::u(&v, "at")).unwrap_or(0);
             if old(at) || at == 0 {

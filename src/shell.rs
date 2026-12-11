@@ -397,7 +397,76 @@ fn is_wait_flat(cmd: &str) -> bool {
             })
 }
 
-/// What a file wait is waiting for.
+/// The remote watcher the command runs, if any: `gh run watch` or `gh pr
+/// checks ... --watch` (`gh.exe` too), in command position. They sleep
+/// between network calls and print little, so they read idle while what
+/// they wait for runs on another machine (10 Dec: both read as idle after
+/// about a minute).
+pub fn remote_watch(cmd: &str) -> Option<&'static str> {
+    let t = tokens(cmd);
+    for i in command_words(&t) {
+        let prog = crate::paths::file_name(&t[i]);
+        if prog != "gh" && prog != "gh.exe" {
+            continue;
+        }
+        let args: Vec<&str> = t[i + 1..]
+            .iter()
+            .take_while(|w| !is_operator(w))
+            .map(String::as_str)
+            .collect();
+        // The subcommand's words, wherever flags (`-R owner/repo`) put them.
+        let words: Vec<&str> = args
+            .iter()
+            .copied()
+            .filter(|w| !w.starts_with('-'))
+            .collect();
+        let has = |a: &str, b: &str| words.windows(2).any(|w| w[0] == a && w[1] == b);
+        if has("run", "watch") {
+            return Some("gh run watch");
+        }
+        if has("pr", "checks") && args.iter().any(|w| *w == "--watch") {
+            return Some("gh pr checks --watch");
+        }
+    }
+    None
+}
+
+/// A timer: the command starts with `sleep` of at least `TIMER_SECS`
+/// (`sleep 150 && gh pr checks 7`, `sleep 120; tail log`), in Bash, or
+/// PowerShell's `Start-Sleep`. Run again and again it is polling.
+pub fn is_timer(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    if lower.trim_start().starts_with("start-sleep") {
+        return true;
+    }
+    let t = tokens(cmd);
+    let Some(&i) = command_words(&t)
+        .iter()
+        .find(|&&i| !(t[i].contains('=') || matches!(t[i].as_str(), "time" | "command" | "exec")))
+    else {
+        return false;
+    };
+    if t[i] != "sleep" {
+        return false;
+    }
+    let args: Vec<String> = t[i + 1..]
+        .iter()
+        .take_while(|w| !is_operator(w))
+        .cloned()
+        .collect();
+    sleep_secs(&args).is_some_and(|s| s >= TIMER_SECS)
+}
+
+/// The shortest `sleep` that makes a command a timer, seconds.
+pub const TIMER_SECS: u64 = 10;
+
+/// A command an agent runs to pass the time until something happens: a wait
+/// (`is_wait_at`), a timer (`is_timer`) or a remote watcher. A short one run
+/// again and again is polling (SPEC.md section 17, 11 December).
+pub fn is_poll(cmd: &str, cwd: &str) -> bool {
+    !runs_vigil_watch(cmd) && (is_timer(cmd) || remote_watch(cmd).is_some() || is_wait_at(cmd, cwd))
+}
+
 /// The seconds a `sleep` with these arguments lasts (`900`, `1.5`, `5m`,
 /// `2h`, `1d`, several summed, as GNU and BSD `sleep` take them). `None`
 /// for anything else (`infinity`, a variable).
@@ -836,5 +905,61 @@ mod tests {
     fn literal_patterns() {
         assert!(literal("INGEST DONE"));
         assert!(!literal("DONE|error"));
+    }
+
+    #[test]
+    fn remote_watchers() {
+        let yes = [
+            ("gh run watch 123", "gh run watch"),
+            ("gh run watch --interval 120 --exit-status", "gh run watch"),
+            (
+                "gh pr checks 7 --watch --interval 120",
+                "gh pr checks --watch",
+            ),
+            ("cd repo && gh pr checks --watch", "gh pr checks --watch"),
+            (
+                "'C:/Program Files/GitHub CLI/gh.exe' run watch 5",
+                "gh run watch",
+            ),
+            ("GH_PAGER= gh -R o/r run watch 5", "gh run watch"),
+        ];
+        for (c, w) in yes {
+            assert_eq!(super::remote_watch(c), Some(w), "{c}");
+        }
+        for c in [
+            "gh pr checks 7",
+            "gh run view 5 --log",
+            "echo gh run watch",
+            "gh pr checks 7 | grep watch",
+            "# gh run watch 5",
+        ] {
+            assert_eq!(super::remote_watch(c), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn timers_and_polls() {
+        for c in [
+            "sleep 150 && gh pr checks 7",
+            "sleep 2m; tail -n 5 build.log",
+            "Start-Sleep -Seconds 120; Get-Content x.log",
+        ] {
+            assert!(super::is_timer(c), "{c}");
+            assert!(super::is_poll(c, ""), "{c}");
+        }
+        for c in [
+            "sleep 2 && curl localhost:5173",
+            "cargo build && sleep 30",
+            "ls",
+        ] {
+            assert!(!super::is_timer(c), "{c}");
+        }
+        assert!(super::is_poll(
+            "until grep -q DONE x.log; do sleep 5; done",
+            ""
+        ));
+        assert!(super::is_poll("gh run watch 5", ""));
+        assert!(!super::is_poll("cargo test", ""));
+        assert!(!super::is_poll("vigil watch --session s", ""));
     }
 }

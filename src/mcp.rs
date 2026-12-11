@@ -23,7 +23,7 @@ pub struct Server {
     pub read_only: &'static [&'static str],
 }
 
-pub const INSTRUCTIONS: &str = "Vigil watches the background processes agents start and tells the main agent when one needs a decision: an idle process an agent waits on, a wait that cannot complete, a leftover. It measures and reports; you decide. \
+pub const INSTRUCTIONS: &str = "Vigil watches the background processes agents start and tells the main agent when one needs a decision: an idle process an agent waits on, a wait that cannot complete, a leftover, a sub-agent that polls. It measures and reports; you decide. \
 vigil_stale lists what needs a decision now, each with evidence (signals, last output, who waits, a narrower rerun hint). \
 Decide each: vigil_expect (how long it should take; asked again only if idle past it), vigil_keep, vigil_snooze, or vigil_kill (announced in its output, TERM then KILL, proven gone). \
 Respawn with your own Bash tool, so Claude Code tracks the new task. For check-ins while you wait, run `vigil watch --session <id>` with run_in_background; it is not an MCP tool.";

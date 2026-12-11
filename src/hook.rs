@@ -533,7 +533,13 @@ fn post_tool(
     let resp = v.get("tool_response").cloned().unwrap_or(Value::Null);
     let tid = s(v, "tool_use_id");
     let mut registered = false;
+    let mut poll_note = None;
     if shell_tool(&tool) {
+        // When a plain foreground call began (the pre-tool hook's record).
+        let call_began = st
+            .read("calls", &pending_name(sid, &tid))
+            .map(|c| u(&c, "at"))
+            .unwrap_or(0);
         let mut w = Waiter::load(st, sid, agent);
         if !w.in_wait_id.is_empty() && w.in_wait_id == tid {
             w.in_wait_id.clear();
@@ -628,6 +634,15 @@ fn post_tool(
                 ) > 0;
             }
         }
+        // Polling: a short foreground wait, or a timer put in the
+        // background, counted per agent (SPEC.md section 17, 11 Dec).
+        let timer_in_background = store::safe_name(&task) && shell::is_timer(&cmd);
+        let short_wait = call_began > 0
+            && now.saturating_sub(call_began) < crate::poll::short()
+            && shell::is_poll(&cmd, cwd);
+        if timer_in_background || short_wait {
+            poll_note = crate::poll::count(st, sid, agent, agent_type, &cmd, now);
+        }
     } else if tool == "Monitor" {
         let task = s(&resp, "taskId");
         if store::safe_name(&task) && Group::load(st, &task).is_none() {
@@ -659,9 +674,10 @@ fn post_tool(
     // worker was claimed by an earlier record and given its command).
     registered |= settle_pending(st, sid, now) > 0;
     if agent != "main" {
-        return None;
+        // A sub-agent is told only about its own polling.
+        return poll_note.map(|t| context("PostToolUse", &t));
     }
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = poll_note.into_iter().collect();
     if registered {
         if let Some(mut s0) = Session::load(st, sid) {
             // The hook form starts the watcher beside this hook: nothing to
@@ -1001,13 +1017,25 @@ fn stopped(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now:
     let _ = w.save(st);
 }
 
+/// The hold's instructions, after the shells it names. One way to wait, the
+/// same as the polling nudge's (`poll.rs`): one wait in the background, then
+/// end the turn.
+pub const HOLD_TEXT: &str = "Decide each now: `vigil kill <id>` one you no longer need; `vigil keep <id>` one that must outlive you, and say so in your report; `vigil expect <id> <duration>` one that is only slow. To have the result of one you keep running, start one wait in the background (run_in_background) that ends when it does, then end your turn: you will be told when that wait ends. Do not wait in a loop of short waits.";
+
 /// A sub-agent that stops while shells it started still run is held back
-/// once (9 Dec: twice a sub-agent ended "waiting on background work" with
-/// no report and its runs unfinished, and nothing wakes a sub-agent that has
-/// ended). Its own groups only, that are still running and that it did not
-/// mark with `vigil keep` or `vigil expect`. Not when the stop already
-/// follows a stop hook's block (`stop_hook_active`), and once for each set
-/// of shells. Returns the reason to block with.
+/// once, for those that will not wake it or will never end (9 Dec: twice a
+/// sub-agent ended "waiting on background work" with no report and its
+/// runs unfinished). Claude Code 2.1.x resumes a sub-agent when a
+/// background task of its own ends, so a shell listed `running` in the
+/// stop's `background_tasks` that Vigil does not judge idle or unable to
+/// complete is not held for (11 Dec: the hold cost every sub-agent that
+/// waited the right way one more turn). Held for: a shell it started that
+/// is not listed as running (a detached leftover, or what a task whose
+/// shell exited left behind), and a listed one that is idle or cannot
+/// complete. Its own groups only, that it did not mark with `vigil keep` or
+/// `vigil expect`. Not when the stop already follows a stop hook's block
+/// (`stop_hook_active`), and once for each set of shells. Returns the
+/// reason to block with.
 fn subagent_hold(st: &Store, v: &Value, sid: &str, agent: &str, now: u64) -> Option<String> {
     if agent == "main" || store::b(v, "stop_hook_active") {
         return None;
@@ -1035,6 +1063,7 @@ fn subagent_hold(st: &Store, v: &Value, sid: &str, agent: &str, now: u64) -> Opt
         return None;
     }
     let snap = Snapshot::take().ok()?;
+    let all = Group::all(st);
     let mut left: Vec<String> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
     for mut g in mine {
@@ -1045,15 +1074,43 @@ fn subagent_hold(st: &Store, v: &Value, sid: &str, agent: &str, now: u64) -> Opt
             let _ = g.save(st);
         }
         let alive = !activity::live_members(&g, &snap).is_empty();
-        if alive || listed_running(&g.id) {
-            ids.push(g.id.clone());
-            left.push(format!(
-                "{} \"{}\" (running {})",
-                g.id,
-                g.purpose,
-                crate::model::fmt_duration(now.saturating_sub(g.registered))
-            ));
+        if !alive && !listed_running(&g.id) {
+            continue;
         }
+        let a = if alive {
+            activity::sample(st, &g, &snap, now)
+        } else {
+            crate::model::Activity::load(st, &g.id)
+        };
+        let why = if !listed_running(&g.id) || activity::exit_code(&g).is_some() {
+            "it will not wake you: it is not a running background task of yours (a detached leftover, or what a task whose shell exited left behind)".to_string()
+        } else if let Some(c) = shell::is_wait_at(&g.command, &g.project)
+            .then(|| detect::cannot_arrive_for(st, &g, &snap, now))
+            .flatten()
+        {
+            format!("it may never end: {c}")
+        } else if alive
+            && a.sampled_at > 0
+            && a.idle_samples > 0
+            && detect::idle_enough(&a, now)
+            && detect::held_busy(st, &all, &g, now).is_none()
+            && !detect::busy_relative(st, &g, &a)
+        {
+            format!(
+                "it may never end: idle {}",
+                crate::model::fmt_duration(a.idle_for(now))
+            )
+        } else {
+            // Running and listed: its end wakes the agent.
+            continue;
+        };
+        ids.push(g.id.clone());
+        left.push(format!(
+            "{} \"{}\" (running {}): {why}",
+            g.id,
+            g.purpose,
+            crate::model::fmt_duration(now.saturating_sub(g.registered))
+        ));
     }
     if left.is_empty() {
         return None;
@@ -1065,8 +1122,8 @@ fn subagent_hold(st: &Store, v: &Value, sid: &str, agent: &str, now: u64) -> Opt
         return None;
     }
     Some(format!(
-        "You are ending while shells you started still run: {}. Nothing will wake you when they finish, so your report would not include them. Either wait for them with one blocking call (a foreground wait that returns when they end), or kill those you no longer need (`vigil kill <id>`); then write your report with their results. If one must outlive you, mark it with `vigil keep <id>` and say so in your report.",
-        left.join(", ")
+        "You are ending while shells you started still run that will not wake you or may never end: {}. {HOLD_TEXT}",
+        left.join("; ")
     ))
 }
 
@@ -1101,19 +1158,27 @@ fn hook_checkin(st: &Store, sid: &str, cwd: &str, now: u64, at_stop: bool) -> Op
         .into_iter()
         .filter(|g| g.session == sid && g.kind == "shell")
         .collect();
-    if groups.is_empty() {
+    // A sub-agent found polling is told with no group to sample.
+    let prefix = format!("{sid}-");
+    let polling = st.list("polls").iter().any(|n| n.starts_with(&prefix));
+    if groups.is_empty() && !polling {
         return None;
     }
-    let snap = Snapshot::take().ok()?;
+    let snap = if groups.is_empty() {
+        None
+    } else {
+        Some(Snapshot::take().ok()?)
+    };
     for mut g in groups {
-        if (g.pgid == 0 && activity::resolve(&mut g, &snap))
+        let Some(snap) = &snap else { break };
+        if (g.pgid == 0 && activity::resolve(&mut g, snap))
             || (g.pgid != 0
                 && crate::model::Activity::load(st, &g.id).gone_at == 0
-                && activity::resolve_again(&mut g, &snap))
+                && activity::resolve_again(&mut g, snap))
         {
             let _ = g.save(st);
         }
-        activity::sample(st, &g, &snap, now);
+        activity::sample(st, &g, snap, now);
     }
     let scope = Scope {
         session: Some(sid.to_string()),
