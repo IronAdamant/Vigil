@@ -97,20 +97,24 @@ pub fn held_busy(st: &Store, all: &[Group], g: &Group, now: u64) -> Option<Strin
 }
 
 /// Another live task of the wait's owner, which may be what it waits for:
-/// for a sub-agent, its own tasks; for the main agent, any task of the
-/// session (11 Dec: a lane agent started a batch in the background, then
-/// waited for the summary file the batch writes as its last step, and the
-/// wait was reported as one that cannot complete while the batch compiled).
-/// Monitors and other waits are not producers, unless a wait is working (its
-/// CPU or bytes counted). A task whose processes were never found within the
-/// grace is not live.
+/// the tasks that same agent started, the main agent's as a sub-agent's
+/// (11 Dec: a lane agent started a batch in the background, then waited for
+/// the summary file the batch writes as its last step, and the wait was
+/// reported as one that cannot complete while the batch compiled). Not the
+/// tasks of other agents: in a session of nine sub-agents one of them is
+/// always running, and a dead wait of the main agent would be hidden for
+/// hours (8 Dec, "stale processes should be made noisy"). Across owners the
+/// busy neighbour's hold applies (`cannot_arrive_for`). A wait whose owner
+/// is not known is held by nothing. Monitors and other waits are not
+/// producers, unless a wait is working (its CPU or bytes counted). A task
+/// whose processes were never found within the grace is not live.
 pub fn owner_task(st: &Store, all: &[Group], g: &Group, now: u64) -> Option<String> {
-    if g.session.is_empty() {
+    if g.session.is_empty() || g.agent.is_empty() {
         return None;
     }
     all.iter()
         .filter(|o| o.id != g.id && o.session == g.session && o.kind == "shell" && o.owned())
-        .filter(|o| g.agent == "main" || o.agent == g.agent)
+        .filter(|o| o.agent == g.agent)
         .find(|o| {
             let a = Activity::load(st, &o.id);
             if a.gone_at > 0 {

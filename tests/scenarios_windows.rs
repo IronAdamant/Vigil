@@ -1564,10 +1564,11 @@ fn with_the_hook_form_the_agent_is_not_asked_to_start_a_watcher() {
     reap(c);
 }
 
-// A sub-agent that stops while shells it started still run is held back
-// once, with them named; not again for the same shells, not when the stop
-// follows a stop hook's block, and not for shells it kept or gave an
-// expectation.
+// A sub-agent that stops while shells it started still run, and that are
+// not running background tasks of its own (here none is listed), is held
+// back once, with them named: their end will not wake it. Not again for the
+// same shells, not when the stop follows a stop hook's block, and not for
+// shells it kept or gave an expectation.
 #[test]
 fn a_sub_agent_is_held_back_once_while_its_shells_run() {
     let Some(mut e) = Env::new("subhold") else {
@@ -1584,7 +1585,9 @@ fn a_sub_agent_is_held_back_once_while_its_shells_run() {
     let first = stop(&e, false);
     assert!(first.contains("\"decision\":\"block\""), "{first}");
     assert!(first.contains("tsub1"), "{first}");
-    assert!(first.contains("one blocking call"), "{first}");
+    assert!(first.contains("it will not wake you"), "{first}");
+    assert!(first.contains("then end your turn"), "{first}");
+    assert!(!first.contains("one blocking call"), "{first}");
     assert_eq!(stop(&e, false).trim(), "{}", "said once");
     let b = e.sub_task("tsub2", &fx("busy"), "a7");
     e.resolved("tsub2");
@@ -1610,6 +1613,54 @@ fn a_sub_agent_is_held_back_once_while_its_shells_run() {
     reap(a);
     reap(b);
     reap(c);
+}
+
+// A sub-agent that ends its turn beside a working background task of its
+// own is not held: Claude Code resumes it when that task ends (11 Dec: the
+// hold cost every sub-agent that waited the right way one more turn).
+// Beside an idle one of its own it is held once, as that one may never end;
+// and once the working one is no longer listed, it is held for that too.
+#[test]
+fn a_sub_agent_is_not_held_beside_its_own_working_background_task() {
+    let Some(mut e) = Env::new("subwake") else {
+        return;
+    };
+    let stop = |e: &Env, listed: &[&str]| {
+        let list: Vec<String> = listed
+            .iter()
+            .map(|t| format!("{{\"id\":\"{t}\",\"status\":\"running\",\"type\":\"local_bash\"}}"))
+            .collect();
+        let rest = format!(
+            ",\"agent_id\":\"a9\",\"agent_type\":\"general-purpose\",\"stop_hook_active\":false,\"background_tasks\":[{}]",
+            list.join(",")
+        );
+        e.hook_raw("subagent-stop", &e.base_json("SubagentStop", &rest))
+    };
+    let a = e.sub_task("twork", &fx("busy"), "a9");
+    e.resolved("twork");
+    pause(1100);
+    assert_eq!(stop(&e, &["twork"]).trim(), "{}", "a working task wakes it");
+    let b = e.sub_task("tidle", "sleep 600", "a9");
+    e.resolved("tidle");
+    for _ in 0..30 {
+        if e.state_of("tidle") == "idle" {
+            break;
+        }
+        pause(1100);
+    }
+    e.samples(3);
+    let held = stop(&e, &["twork", "tidle"]);
+    assert!(held.contains("\"decision\":\"block\""), "{held}");
+    assert!(held.contains("tidle"), "{held}");
+    assert!(held.contains("it may never end: idle"), "{held}");
+    assert!(!held.contains("twork"), "{held}");
+    assert!(held.contains("then end your turn"), "{held}");
+    assert_eq!(stop(&e, &["twork", "tidle"]).trim(), "{}", "said once");
+    let gone = stop(&e, &["tidle"]);
+    assert!(gone.contains("twork"), "{gone}");
+    assert!(gone.contains("it will not wake you"), "{gone}");
+    reap(a);
+    reap(b);
 }
 
 // A cargo waiting for another cargo's lock is busy while the holder works,
@@ -1761,6 +1812,62 @@ fn a_monitor_is_held_beside_a_busy_task_of_another_agent() {
     assert!(out.contains("vigil: mwait"), "{out}");
     assert!(out.contains("may still be its producer"), "{out}");
     end_group(b);
+}
+
+// The main agent's wait is held only by tasks the main agent started. In a
+// session of nine sub-agents one of them is always running: beside a busy
+// sub-agent's task, a dead wait of the main agent is reported after the
+// busy neighbour's hold, with that said (8 Dec; ruled 11 Dec).
+#[test]
+fn a_main_wait_beside_a_busy_sub_agent_task_is_reported_after_the_delay() {
+    let Some(mut e) = Env::new("mainhold") else {
+        return;
+    };
+    std::fs::write(e.dir.join("never.log"), "nothing yet\n").unwrap();
+    let b = e.sub_task("tsubbusy", &fx("spin"), "lane6");
+    let w = e.task(
+        "tmwait",
+        "until grep -q 'ALL DONE' never.log; do sleep 1; done",
+    );
+    e.main_waits_on(&["tmwait"]);
+    let out = e.stale_until(60, |o| o.contains("cannot-arrive"));
+    assert!(out.contains("vigil: tmwait"), "{out}");
+    assert!(out.contains("may still be its producer"), "{out}");
+    reap(b);
+    reap(w);
+}
+
+// Beside a task the main agent started itself, its wait is busy until that
+// task ends, as a sub-agent's is beside its own.
+#[test]
+fn a_main_wait_beside_its_own_busy_task_is_held() {
+    let Some(mut e) = Env::new("mainown") else {
+        return;
+    };
+    let b = e.task("tmbatch", &fx("spin"));
+    let w = e.task(
+        "tmsumm",
+        "until grep -q 'BATCH DONE' out/summary.txt; do sleep 1; done",
+    );
+    e.main_waits_on(&["tmsumm"]);
+    for _ in 0..14 {
+        let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+        assert!(
+            !out.contains("vigil: tmsumm"),
+            "reported while its batch runs:\n{out}"
+        );
+        pause(1100);
+    }
+    let state = e.state_of("tmsumm");
+    assert!(
+        state == "busy, beside tmbatch" || state == "busy",
+        "{state}"
+    );
+    end_group(b);
+    let out = e.stale_until(40, |o| o.contains("cannot-arrive"));
+    assert!(out.contains("vigil: tmsumm"), "{out}");
+    assert!(!out.contains("may still be its producer"), "{out}");
+    reap(w);
 }
 
 // `gh run watch` and `gh pr checks --watch` sleep between network calls and

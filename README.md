@@ -96,10 +96,11 @@ new connection, and nobody holds the awaited file open for writing.
   lock, while a cargo or rustc that may hold it works (when none does, the
   check-in says the lock has no holder, or that the holder is idle too). A
   process stopped by a signal is named as stopped.
-- **Counts some quiet groups as busy.** A wait is busy while its owner has
-  another task running, which may be what it waits for (a sub-agent's own
-  tasks; for the main agent, any task of the session): `vigil list` shows
-  `busy, beside <id>`. `gh run watch` and `gh pr checks --watch` wait on
+- **Counts some quiet groups as busy.** A wait is busy while the agent that
+  started it has another task of its own running, which may be what it
+  waits for: `vigil list` shows `busy, beside <id>`. Another agent's busy
+  task only delays a wait that cannot complete by 5 minutes, and the
+  check-in then says that task may be its producer. `gh run watch` and `gh pr checks --watch` wait on
   another machine and are busy for up to 2 hours (`busy, remote watcher`).
   A task whose output ends with Claude Code's `[exited with code N]` line
   has ended: nobody waits on it, and what it left running can only be a
@@ -180,9 +181,14 @@ only. In `~/.claude/settings.json`:
 The `Stop` hook holds the main agent back once when something is due a
 decision as it stops, with the check-in as the reason, and once when
 background tasks still run and no `vigil watch` does. The `SubagentStop`
-hook holds a sub-agent back once when shells it started still run (unless
-it marked them with `vigil keep` or `vigil expect`), so it waits for them or
-kills them and then reports, instead of ending with its runs unfinished.
+hook lets a sub-agent end its turn beside its own working background tasks
+(Claude Code wakes it when they end), and holds it back once for shells it
+started that will not wake it (not running background tasks of its own:
+detached leftovers) or may never end (idle, or a wait that cannot
+complete), unless it marked them with `vigil keep` or `vigil expect`. It is
+told to kill, keep or expect each, and to have a result by starting one
+wait in the background and ending its turn, instead of ending with its runs
+unfinished.
 
 On Windows, give the `PreToolUse` entry the matcher `Bash|PowerShell`:
 Claude Code has both shell tools there.

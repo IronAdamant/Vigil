@@ -5,13 +5,26 @@
 From a two-day run of nine-agent waves (SPEC.md section 17, 10 and 11
 December 2026):
 
-- A wait is busy while its owner has another task running (a sub-agent's
-  own tasks; for the main agent, any task of the session): no check-in of
-  any kind until that task ends. A lane agent's wait for its own batch's
-  summary file was called cannot-arrive at 11 s and 1m07s. `vigil list`
-  shows `busy, beside <id>`. The busy-neighbour hold of 8 December now
-  applies across owners, and to Monitors too (a Monitor's idle clock read
-  decades, so it never applied).
+- A wait is busy while the agent that started it has another task of its
+  own running (a sub-agent's own tasks; for the main agent, only the tasks
+  the main agent started, not its sub-agents'): no check-in of any kind
+  until that task ends. A lane agent's wait for its own batch's summary
+  file was called cannot-arrive at 11 s and 1m07s. `vigil list` shows
+  `busy, beside <id>`. Across owners the busy-neighbour hold of 8 December
+  stays: another agent's busy task delays cannot-arrive by ten samples,
+  and the check-in then says it may be the producer (in a session of nine
+  sub-agents one is always running, and a dead wait of the main agent must
+  not be hidden for hours). That hold now applies to Monitors too (a
+  Monitor's idle clock read decades, so it never applied).
+- The SubagentStop hold no longer holds a sub-agent beside its own working
+  background tasks: Claude Code 2.1.x resumes a sub-agent when one of them
+  ends, and the hold's "Nothing will wake you ... one blocking call" cost
+  every agent that waited the right way one more turn. It holds once for
+  shells the agent started that will not wake it (not listed as running
+  background tasks: detached leftovers) or may never end (idle, or a wait
+  that cannot complete), names which, and says to kill, keep or expect
+  each, and to wait with one wait in the background and end the turn, as
+  the polling text does.
 - A wait younger than six sample periods (3 minutes) is never called
   cannot-arrive; `VIGIL_CANNOT_ARRIVE_AFTER` sets it.
 - Polling: the PostToolUse hook counts an agent's short waits (foreground
@@ -55,9 +68,11 @@ holds the polling counts. New output: the state texts `busy, beside <id>`,
 `vigil list`, the finding kind `polling` in check-ins and `vigil stale`
 (its `id` is the sub-agent's id, its `class` is `agent`), and a
 PostToolUse `additionalContext` for a sub-agent that polls (sub-agents'
-hook calls printed only `{}` before). A sub-agent's wait beside its own
+hook calls printed only `{}` before). A wait beside its own agent's
 running task, and a remote watcher, no longer produce check-ins that 0.1.0
-gave; a cannot-arrive comes three minutes later at the soonest. Restart
+gave; a cannot-arrive comes three minutes later at the soonest. The
+SubagentStop block reason has new text, and a sub-agent beside only its
+own working background tasks is no longer blocked. Restart
 watchers and MCP servers after installing (`vigil list` names old builds).
 
 ## 0.1.0 (2026-12-10)
