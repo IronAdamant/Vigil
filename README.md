@@ -96,14 +96,27 @@ new connection, and nobody holds the awaited file open for writing.
   lock, while a cargo or rustc that may hold it works (when none does, the
   check-in says the lock has no holder, or that the holder is idle too). A
   process stopped by a signal is named as stopped.
+- **Counts some quiet groups as busy.** A wait is busy while its owner has
+  another task running, which may be what it waits for (a sub-agent's own
+  tasks; for the main agent, any task of the session): `vigil list` shows
+  `busy, beside <id>`. `gh run watch` and `gh pr checks --watch` wait on
+  another machine and are busy for up to 2 hours (`busy, remote watcher`).
+  A task whose output ends with Claude Code's `[exited with code N]` line
+  has ended: nobody waits on it, and what it left running can only be a
+  leftover.
 - **Asks** the main agent when a decision is due:
   - an agent waits on a group that has been idle for a full minute (the pair);
   - a group runs past the time the agent said it would take, and is idle;
   - a wait cannot complete: the pattern is absent and no process writes the file
-    (for `grep -r`, any file in the folder);
+    (for `grep -r`, any file in the folder); never for a wait under 3
+    minutes old;
   - a leftover nobody waits on has been idle for 5 minutes (asked again
     every 45);
-  - processes from an ended session are still running.
+  - processes from an ended session are still running;
+  - a sub-agent polls: it starts short waits again and again (4 within 30
+    minutes, each back within 5, or a `sleep` put in the background). The
+    agent itself is told at the call, from its 4th, to start one wait in the
+    background and end its turn; the main agent is told once per agent.
 - **Shows evidence** with each check-in: the signals, the last output lines,
   who waits (including a main agent waiting through a sub-agent), and a
   narrower rerun hint when it recognises the shape.
@@ -121,7 +134,7 @@ new connection, and nobody holds the awaited file open for writing.
 cargo install --git https://github.com/IronAdamant/Vigil --locked
 
 # or pinned to the release
-cargo install --git https://github.com/IronAdamant/Vigil --tag v0.1.0 --locked
+cargo install --git https://github.com/IronAdamant/Vigil --tag v0.2.0 --locked
 ```
 
 or from a clone:
@@ -278,6 +291,21 @@ State lives outside any repository: `$VIGIL_STATE_DIR`, else
 `$XDG_STATE_HOME/vigil`, else `~/.local/state/vigil` (on Windows
 `%LOCALAPPDATA%\vigil`). Records of ended sessions are removed a week after
 their last process is gone.
+
+### Settings
+
+Environment variables, each optional (durations as `90`, `3m`, `1h30m`):
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `VIGIL_CANNOT_ARRIVE_AFTER` | 6 sample periods (3m) | the youngest a wait can be and be called cannot-arrive |
+| `VIGIL_REMOTE_WATCH_LIMIT` | 2h | how long `gh run watch` and `gh pr checks --watch` count as busy |
+| `VIGIL_POLL_COUNT` | 4 | short waits in the window that make polling |
+| `VIGIL_POLL_WINDOW` | 30m | the window they are counted in |
+| `VIGIL_POLL_SHORT` | 5m | a foreground wait back sooner than this is short |
+| `VIGIL_SAMPLE_SECS` | 30 | the sample period (tests) |
+
+Hooks read them too: put them in the `env` of Claude Code's settings.
 
 ## On Windows
 

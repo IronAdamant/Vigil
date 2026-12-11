@@ -42,7 +42,15 @@ fn owner(g: &Group) -> String {
 }
 
 /// The state shown by `vigil list`.
-fn state(st: &Store, g: &Group, a: &Activity, d: &Decision, snap: &Snapshot, now: u64) -> String {
+fn state(
+    st: &Store,
+    all: &[Group],
+    g: &Group,
+    a: &Activity,
+    d: &Decision,
+    snap: &Snapshot,
+    now: u64,
+) -> String {
     if g.kind == "monitor" {
         return if !g.finished.is_empty() {
             format!("finished ({})", g.finished)
@@ -70,9 +78,17 @@ fn state(st: &Store, g: &Group, a: &Activity, d: &Decision, snap: &Snapshot, now
         "cannot-arrive".to_string()
     } else if a.idle_samples == 0 {
         "busy".to_string()
+    } else if let Some(why) = detect::held_busy(st, all, g, now) {
+        // Quiet, and busy all the same: a wait beside its owner's task, or
+        // a remote watcher.
+        format!("busy, {why}")
     } else {
         "idle".to_string()
     };
+    if let Some(code) = activity::exit_code(g) {
+        // Its shell has exited; what is left is what it started.
+        s.push_str(&format!(", shell exited {code}"));
+    }
     if !a.listening.is_empty() {
         s.push_str(", server");
     } else if s == "idle" && !a.conns.is_empty() {
@@ -164,10 +180,10 @@ pub fn list(st: &Store, ended: Ended, session: Option<&str>) -> Result<Answer, S
     let mut hidden = 0usize;
     let mut groups = Group::all(st);
     groups.sort_by_key(|g| g.registered);
-    for g in groups.into_iter().filter(|g| in_scope(g, session)) {
+    for g in groups.iter().filter(|g| in_scope(g, session)) {
         let a = Activity::load(st, &g.id);
         let d = Decision::load(st, &g.id);
-        if let Some(at) = ended_at(&g, &a, now) {
+        if let Some(at) = ended_at(g, &a, now) {
             match ended {
                 Ended::Hidden => continue,
                 Ended::Within(w) if now.saturating_sub(at) > w => {
@@ -177,8 +193,8 @@ pub fn list(st: &Store, ended: Ended, session: Option<&str>) -> Result<Answer, S
                 Ended::Within(_) => {}
             }
         }
-        let st_text = state(st, &g, &a, &d, &snap, now);
-        let waiters = detect::waiters_of(st, &g);
+        let st_text = state(st, &groups, g, &a, &d, &snap, now);
+        let waiters = detect::waiters_of(st, g);
         let age = now.saturating_sub(g.registered);
         let idle = if a.sampled_at == 0 || a.gone_at > 0 || g.kind == "monitor" {
             0
@@ -190,7 +206,7 @@ pub fn list(st: &Store, ended: Ended, session: Option<&str>) -> Result<Answer, S
             g.id,
             g.class,
             g.kind,
-            evidence::cut(&owner(&g), 14),
+            evidence::cut(&owner(g), 14),
             fmt_duration(age),
             fmt_duration(idle),
             st_text,
@@ -205,7 +221,7 @@ pub fn list(st: &Store, ended: Ended, session: Option<&str>) -> Result<Answer, S
             ("id", Value::str(&g.id)),
             ("class", Value::str(&g.class)),
             ("kind", Value::str(&g.kind)),
-            ("owner", Value::str(owner(&g))),
+            ("owner", Value::str(owner(g))),
             ("session", Value::str(&g.session)),
             ("purpose", Value::str(&g.purpose)),
             ("command", Value::str(&g.command)),
@@ -289,8 +305,8 @@ fn finding_value(f: &Finding, now: u64) -> Value {
                 &f.activity,
                 &activity::last_output(&f.group, &f.activity, 5),
             ) {
-                Some(h) => Value::String(h),
-                None => Value::Null,
+                Some(h) if f.kind != Kind::Polling => Value::String(h),
+                _ => Value::Null,
             },
         ),
         ("evidence", Value::String(evidence::block(f, now))),
@@ -300,7 +316,8 @@ fn finding_value(f: &Finding, now: u64) -> Value {
 /// Idle groups that are not (yet) a check-in, for `vigil stale`.
 fn idle_rest(st: &Store, session: Option<&str>, have: &[Finding], now: u64) -> Vec<Finding> {
     let mut out = Vec::new();
-    for g in Group::all(st) {
+    let all = Group::all(st);
+    for g in all.iter().cloned() {
         if g.kind == "monitor" || !in_scope(&g, session) || have.iter().any(|f| f.group.id == g.id)
         {
             continue;
@@ -310,7 +327,11 @@ fn idle_rest(st: &Store, session: Option<&str>, have: &[Finding], now: u64) -> V
             continue;
         }
         let d = Decision::load(st, &g.id);
-        if d.kept(now) || d.snoozed(now) || detect::busy_relative(st, &g, &a) {
+        if d.kept(now)
+            || d.snoozed(now)
+            || detect::busy_relative(st, &g, &a)
+            || detect::held_busy(st, &all, &g, now).is_some()
+        {
             continue;
         }
         let waiters = detect::waiters_of(st, &g);
@@ -389,9 +410,9 @@ pub fn show(st: &Store, id: &str) -> Result<Answer, String> {
         .unwrap_or_else(|| {
             let a = Activity::load(st, &g.id);
             let d = Decision::load(st, &g.id);
-            let st_text = state(st, &g, &a, &d, &snap, now);
+            let st_text = state(st, &Group::all(st), &g, &a, &d, &snap, now);
             Finding {
-                kind: if a.idle_samples == 0 && a.gone_at == 0 {
+                kind: if st_text.starts_with("busy") {
                     Kind::Busy
                 } else {
                     Kind::Idle

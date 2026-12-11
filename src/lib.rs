@@ -14,6 +14,7 @@ pub mod mcp;
 pub mod model;
 pub mod ops;
 pub mod paths;
+pub mod poll;
 pub mod procs;
 pub mod ready;
 pub mod scan;

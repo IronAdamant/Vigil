@@ -533,7 +533,13 @@ fn post_tool(
     let resp = v.get("tool_response").cloned().unwrap_or(Value::Null);
     let tid = s(v, "tool_use_id");
     let mut registered = false;
+    let mut poll_note = None;
     if shell_tool(&tool) {
+        // When a plain foreground call began (the pre-tool hook's record).
+        let call_began = st
+            .read("calls", &pending_name(sid, &tid))
+            .map(|c| u(&c, "at"))
+            .unwrap_or(0);
         let mut w = Waiter::load(st, sid, agent);
         if !w.in_wait_id.is_empty() && w.in_wait_id == tid {
             w.in_wait_id.clear();
@@ -628,6 +634,15 @@ fn post_tool(
                 ) > 0;
             }
         }
+        // Polling: a short foreground wait, or a timer put in the
+        // background, counted per agent (SPEC.md section 17, 11 Dec).
+        let timer_in_background = store::safe_name(&task) && shell::is_timer(&cmd);
+        let short_wait = call_began > 0
+            && now.saturating_sub(call_began) < crate::poll::short()
+            && shell::is_poll(&cmd, cwd);
+        if timer_in_background || short_wait {
+            poll_note = crate::poll::count(st, sid, agent, agent_type, &cmd, now);
+        }
     } else if tool == "Monitor" {
         let task = s(&resp, "taskId");
         if store::safe_name(&task) && Group::load(st, &task).is_none() {
@@ -659,9 +674,10 @@ fn post_tool(
     // worker was claimed by an earlier record and given its command).
     registered |= settle_pending(st, sid, now) > 0;
     if agent != "main" {
-        return None;
+        // A sub-agent is told only about its own polling.
+        return poll_note.map(|t| context("PostToolUse", &t));
     }
-    let mut lines = Vec::new();
+    let mut lines: Vec<String> = poll_note.into_iter().collect();
     if registered {
         if let Some(mut s0) = Session::load(st, sid) {
             // The hook form starts the watcher beside this hook: nothing to
@@ -1101,19 +1117,27 @@ fn hook_checkin(st: &Store, sid: &str, cwd: &str, now: u64, at_stop: bool) -> Op
         .into_iter()
         .filter(|g| g.session == sid && g.kind == "shell")
         .collect();
-    if groups.is_empty() {
+    // A sub-agent found polling is told with no group to sample.
+    let prefix = format!("{sid}-");
+    let polling = st.list("polls").iter().any(|n| n.starts_with(&prefix));
+    if groups.is_empty() && !polling {
         return None;
     }
-    let snap = Snapshot::take().ok()?;
+    let snap = if groups.is_empty() {
+        None
+    } else {
+        Some(Snapshot::take().ok()?)
+    };
     for mut g in groups {
-        if (g.pgid == 0 && activity::resolve(&mut g, &snap))
+        let Some(snap) = &snap else { break };
+        if (g.pgid == 0 && activity::resolve(&mut g, snap))
             || (g.pgid != 0
                 && crate::model::Activity::load(st, &g.id).gone_at == 0
-                && activity::resolve_again(&mut g, &snap))
+                && activity::resolve_again(&mut g, snap))
         {
             let _ = g.save(st);
         }
-        activity::sample(st, &g, &snap, now);
+        activity::sample(st, &g, snap, now);
     }
     let scope = Scope {
         session: Some(sid.to_string()),

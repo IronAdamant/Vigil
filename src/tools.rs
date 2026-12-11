@@ -80,13 +80,13 @@ const UNOWNED: Param = Param {
 pub static TOOLS: &[Tool] = &[
     Tool {
         name: "vigil_list",
-        description: "List the watched process groups: id, class, owner, age, idle time, state (busy, idle, cannot-arrive, server, kept, snoozed) and who waits on each.",
+        description: "List the watched process groups: id, class, owner, age, idle time, state (busy, idle, cannot-arrive, server, kept, snoozed; 'busy, beside <id>' is a wait counted busy while its owner's task <id> runs, 'busy, remote watcher (...)' a gh watcher inside its limit, 'shell exited <code>' a task whose shell has ended) and who waits on each.",
         params: &[SESSION, ALL, SINCE],
         run: run_list,
     },
     Tool {
         name: "vigil_stale",
-        description: "What needs a decision now: idle groups, waits that cannot complete, leftovers and earlier sessions' processes, each with its evidence block (signals, last output, waiters, a narrower rerun hint). Changes nothing.",
+        description: "What needs a decision now: idle groups, waits that cannot complete, leftovers, earlier sessions' processes and sub-agents found polling (short waits again and again), each with its evidence block (signals, last output, waiters, a narrower rerun hint). Changes nothing.",
         params: &[SESSION],
         run: run_stale,
     },

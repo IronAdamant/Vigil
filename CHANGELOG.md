@@ -1,6 +1,40 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 (2026-12-11)
+
+From a two-day run of nine-agent waves (SPEC.md section 17, 10 and 11
+December 2026):
+
+- A wait is busy while its owner has another task running (a sub-agent's
+  own tasks; for the main agent, any task of the session): no check-in of
+  any kind until that task ends. A lane agent's wait for its own batch's
+  summary file was called cannot-arrive at 11 s and 1m07s. `vigil list`
+  shows `busy, beside <id>`. The busy-neighbour hold of 8 December now
+  applies across owners, and to Monitors too (a Monitor's idle clock read
+  decades, so it never applied).
+- A wait younger than six sample periods (3 minutes) is never called
+  cannot-arrive; `VIGIL_CANNOT_ARRIVE_AFTER` sets it.
+- Polling: the PostToolUse hook counts an agent's short waits (foreground
+  waits, timers and remote watchers back within 5 minutes, and timers put
+  in the background). From the 4th within 30 minutes the agent is told, in
+  that hook's context, to start one wait in the background and end its
+  turn; the main agent gets a `polling` finding once per sub-agent.
+  `VIGIL_POLL_COUNT`, `VIGIL_POLL_WINDOW`, `VIGIL_POLL_SHORT`.
+- `gh run watch` and `gh pr checks --watch` are busy until they exit, for up
+  to 2 hours (`VIGIL_REMOTE_WATCH_LIMIT`); `vigil list` shows
+  `busy, remote watcher (...)`. Past the limit the check-in says so.
+- A task whose output ends with Claude Code's `[exited with code N]` line
+  has ended: no waited-on, past-expected or cannot-arrive finding, only a
+  leftover review of what it left running; `vigil list` adds
+  `shell exited <code>`. A process older than every recorded member of a
+  group is not counted as its member (on Windows an older console can take
+  a finished task's group number): seen live, a task that had exited with
+  code 0 was brought to the lead as idle and waited on.
+- The macOS dead-producer scenario waits for a sample in which the wait
+  reads idle, as its Windows form does (it failed on a loaded runner).
+
+npm packages and a release workflow (merged after 0.1.0):
+
 
 - npm packages: `@iron_adamant/vigil` (a Node launcher with the `vigil` and
   `vigil-mcp` bins) and one platform package per release target
@@ -14,6 +48,17 @@
 - `npm/pack-check.sh` (run in CI) packs the packages and runs both
   launchers; `tests/npm_versions.rs` keeps their versions equal to
   `Cargo.toml`. One-time setup: `docs/NPM-FIRST-PUBLISH.md`.
+
+Upgrading: state written by 0.1.0 reads unchanged; a new folder `polls/`
+holds the polling counts. New output: the state texts `busy, beside <id>`,
+`busy, remote watcher (gh run watch)` and `..., shell exited <code>` in
+`vigil list`, the finding kind `polling` in check-ins and `vigil stale`
+(its `id` is the sub-agent's id, its `class` is `agent`), and a
+PostToolUse `additionalContext` for a sub-agent that polls (sub-agents'
+hook calls printed only `{}` before). A sub-agent's wait beside its own
+running task, and a remote watcher, no longer produce check-ins that 0.1.0
+gave; a cannot-arrive comes three minutes later at the soonest. Restart
+watchers and MCP servers after installing (`vigil list` names old builds).
 
 ## 0.1.0 (2026-12-10)
 

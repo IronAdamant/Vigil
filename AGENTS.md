@@ -59,13 +59,15 @@ cargo build --release
 - `src/shell.rs` reads shell commands: waits, detaching, file waits, Claude's
   Bash wrapper.
 - `src/detect.rs` which check-ins are due; `src/evidence.rs` the evidence
-  block and narrower hints.
+  block and narrower hints; `src/poll.rs` an agent's short waits counted
+  (polling), the nudge it gets and the main agent's finding.
 - `src/kill.rs` identity, announce, TERM, KILL, prove.
 - `src/hook.rs` the Claude Code hooks; `src/watch.rs` `vigil watch`, the
   section 9 rule and pruning; `src/scan.rs` registration without hooks.
 - `src/ops.rs` the operations the CLI and MCP share; `src/cli.rs`,
   `src/tools.rs`, `src/mcp.rs` (copied from Sigillum), `src/json.rs`
   (copied from Sigillum), `src/ready.rs`.
+- `tests/polling.rs` polling, from hook input alone (every system).
 - `tests/scenarios.rs` the SPEC.md section 15 scenarios against
   `tests/fixtures/*.c`; `tests/sys_macos.rs` the OS layer.
   `tests/scenarios_windows.rs` and `tests/sys_windows.rs` are their Windows

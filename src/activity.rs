@@ -127,22 +127,36 @@ pub fn resolve_again(g: &mut Group, snap: &Snapshot) -> bool {
 /// The live members of the group, if it is still the group that was
 /// registered: some recorded member is alive, or the leader is gone (a
 /// leaderless group cannot have been re-created under a reused pid).
+///
+/// In a leaderless group, a process older than every recorded member is not
+/// the group's unless it was recorded: on Windows the group number is a console creator's pid,
+/// and once that shell has exited an older console whose creator once had
+/// the same pid can take the number (11 Dec: a sub-agent's task that had
+/// exited with code 0 was reported as idle and waited on 1m27s later, its
+/// processes all ended). A group's own later children are younger than it.
 pub fn live_members<'a>(g: &Group, snap: &'a Snapshot) -> Vec<&'a sys::ProcInfo> {
     if g.pgid <= 1 {
         return Vec::new();
     }
-    let now = snap.group(g.pgid);
-    let recorded_alive = now.iter().any(|p| {
+    let all = snap.group(g.pgid);
+    let recorded = |p: &sys::ProcInfo| {
         g.members
             .iter()
             .any(|m| m.pid == p.pid && m.start_us == p.start_us)
-    });
-    let leader_alive = now.iter().any(|p| p.pid == g.pgid);
-    if recorded_alive || (!leader_alive && !g.members.is_empty()) {
-        now
-    } else {
-        Vec::new()
+    };
+    let recorded_alive = all.iter().any(|p| recorded(p));
+    if all.iter().any(|p| p.pid == g.pgid) {
+        // A leader under the number: the same group only if a recorded
+        // member lives (a reused leader pid is another group).
+        return if recorded_alive { all } else { Vec::new() };
     }
+    if g.members.is_empty() {
+        return Vec::new();
+    }
+    let oldest = g.members.iter().map(|m| m.start_us).min().unwrap_or(0);
+    all.into_iter()
+        .filter(|p| p.start_us >= oldest || recorded(p))
+        .collect()
 }
 
 fn entry_parts(e: &str) -> Option<(i32, u64, u64, u64)> {
@@ -380,13 +394,12 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
     a.conns = conns;
     a.listening = listening;
     a.orphaned = snap.orphaned(g.pgid);
-    a.stopped = snap
-        .group(g.pgid)
+    a.stopped = members
         .iter()
         .filter(|p| p.stopped)
         .map(|p| p.pid.to_string())
         .collect();
-    (a.sleep_until, a.sleep_args) = sleeping(&snap.group(g.pgid));
+    (a.sleep_until, a.sleep_args) = sleeping(&members);
     let _ = a.save(st);
     a
 }
@@ -591,6 +604,23 @@ pub fn last_output(g: &Group, a: &Activity, n: usize) -> Vec<String> {
     Vec::new()
 }
 
+/// How the task's shell exited, from the line Claude Code adds to the end
+/// of a task's output file when it does (`[exited with code 0]`): the code.
+/// A sub-agent's task gets no notification Vigil can see, so this line is
+/// how its end is known while what it started may still run (11 Dec).
+pub fn exit_code(g: &Group) -> Option<String> {
+    if g.output.is_empty() {
+        return None;
+    }
+    let last = tail(&g.output, 1)?.pop()?;
+    let code = last
+        .trim()
+        .strip_prefix("[exited with code ")?
+        .strip_suffix(']')?;
+    (!code.is_empty() && code.chars().all(|c| c.is_ascii_digit() || c == '-'))
+        .then(|| code.to_string())
+}
+
 /// The last `n` non-empty lines of a file, reading at most its last 64 KiB.
 pub fn tail(path: &str, n: usize) -> Option<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
@@ -683,6 +713,49 @@ pub fn network_active(st: &Store, a: &mut Activity, now: u64) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // Windows, 11 Dec: once a task's shell had exited, an older console
+    // whose creator once had the same pid took the group number, and its
+    // processes were counted as the task's.
+    #[test]
+    fn an_older_process_under_the_number_is_not_a_member() {
+        use crate::model::{Group, Member};
+        use crate::procs::Snapshot;
+        let p = |pid: i32, start_us: u64| crate::sys::ProcInfo {
+            pid,
+            ppid: 1,
+            pgid: 500,
+            uid: 7,
+            start_us,
+            comm: "x".into(),
+            zombie: false,
+            stopped: false,
+        };
+        let g = Group {
+            pgid: 500,
+            members: vec![Member {
+                pid: 600,
+                start_us: 2_000,
+            }],
+            ..Group::default()
+        };
+        let older = Snapshot {
+            procs: [(700, p(700, 1_000))].into_iter().collect(),
+            uid: 7,
+        };
+        assert!(super::live_members(&g, &older).is_empty());
+        let child = Snapshot {
+            procs: [(700, p(700, 1_000)), (800, p(800, 3_000))]
+                .into_iter()
+                .collect(),
+            uid: 7,
+        };
+        let live: Vec<i32> = super::live_members(&g, &child)
+            .iter()
+            .map(|p| p.pid)
+            .collect();
+        assert_eq!(live, [800]);
+    }
+
     #[test]
     fn reads_nettop() {
         let t = ",bytes_in,bytes_out,\ncurl.1,1000,10,\n,bytes_in,bytes_out,\ncurl.1,1500,10,\n";
