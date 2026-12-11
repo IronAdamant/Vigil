@@ -151,20 +151,125 @@ fn context(event: &str, text: &str) -> String {
     .to_json()
 }
 
+fn is_agy(v: &Value) -> bool {
+    v.get("hookEventName").is_some()
+        || v.get("conversationId").is_some()
+        || v.get("toolCall").is_some()
+}
+
+fn agy_inject(text: &str) -> String {
+    Value::obj(vec![(
+        "injectSteps",
+        Value::Array(vec![Value::obj(vec![(
+            "systemMessage",
+            Value::obj(vec![("systemMessage", Value::str(text))]),
+        )])]),
+    )])
+    .to_json()
+}
+
+fn agy_allow() -> String {
+    Value::obj(vec![("decision", Value::str("allow"))]).to_json()
+}
+
+fn agy_cwd(v: &Value) -> String {
+    let cwd = s(v, "cwd");
+    if !cwd.is_empty() {
+        return cwd;
+    }
+    v.get("workspacePaths")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Normalize an AGY camelCase hook payload into the shape Vigil's hook handlers read.
+fn normalize_agy(v: &Value) -> Value {
+    let mut fields: Vec<(String, Value)> = Vec::new();
+    let sid = s(v, "conversationId");
+    if !sid.is_empty() {
+        fields.push(("session_id".into(), Value::str(&sid)));
+    }
+    let cwd = agy_cwd(v);
+    if !cwd.is_empty() {
+        fields.push(("cwd".into(), Value::str(&cwd)));
+    }
+    let prompt = s(v, "lastUserInput");
+    if !prompt.is_empty() {
+        fields.push(("prompt".into(), Value::str(&prompt)));
+    }
+    if let Some(tc) = v.get("toolCall") {
+        let name = s(tc, "name");
+        if !name.is_empty() {
+            fields.push(("tool_name".into(), Value::str(&name)));
+        }
+        let tid = s(tc, "id");
+        if !tid.is_empty() {
+            fields.push(("tool_use_id".into(), Value::str(&tid)));
+        }
+        if let Some(args) = tc.get("args") {
+            let mut input_fields = Vec::new();
+            let cmd = {
+                let c = s(args, "CommandLine");
+                if c.is_empty() { s(args, "command") } else { c }
+            };
+            if !cmd.is_empty() {
+                input_fields.push(("command".into(), Value::str(&cmd)));
+            }
+            let desc = {
+                let d = s(args, "toolSummary");
+                if d.is_empty() { s(args, "description") } else { d }
+            };
+            if !desc.is_empty() {
+                input_fields.push(("description".into(), Value::str(&desc)));
+            }
+            if store::b(args, "IsDaemon") || store::b(args, "run_in_background") {
+                input_fields.push(("run_in_background".into(), Value::Bool(true)));
+            }
+            fields.push(("tool_input".into(), Value::Object(input_fields)));
+        }
+    }
+    Value::Object(fields)
+}
+
+fn extract_context(reply: &str) -> Option<String> {
+    let v = json::parse(reply).ok()?;
+    v.get("hookSpecificOutput")
+        .and_then(|h| h.get("additionalContext"))
+        .and_then(Value::as_str)
+        .filter(|t| !t.trim().is_empty())
+        .map(str::to_string)
+}
+
 /// Run one hook. Returns what to print.
 pub fn run(event: &str, stdin: &str) -> String {
     let st = Store::open();
+    let agy_fallback = json::parse(stdin).ok().is_some_and(|v| is_agy(&v));
     let out = std::panic::catch_unwind(|| handle(&st, event, stdin))
         .ok()
         .flatten();
-    out.unwrap_or_else(|| "{}".to_string())
+    out.unwrap_or_else(|| {
+        if agy_fallback && matches!(event, "pre-tool" | "stop") {
+            agy_allow()
+        } else {
+            "{}".to_string()
+        }
+    })
 }
 
 fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
-    let v = json::parse(stdin).ok()?;
+    let raw = json::parse(stdin).ok()?;
+    let agy = is_agy(&raw);
+    let v = if agy { normalize_agy(&raw) } else { raw.clone() };
     let sid = s(&v, "session_id");
     if !store::safe_name(&sid) {
-        return None;
+        return agy
+            .then(|| match event {
+                "pre-tool" | "stop" => agy_allow(),
+                _ => "{}".to_string(),
+            });
     }
     let now = store::now();
     let agent = match s(&v, "agent_id") {
@@ -175,7 +280,19 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
     let agent_type = s(&v, "agent_type");
     let cwd = s(&v, "cwd");
     match event {
-        "session-start" => session_start(st, &sid, &cwd, now),
+        "session-start" => {
+            let out = session_start(st, &sid, &cwd, now);
+            if agy {
+                Some(
+                    out.as_deref()
+                        .and_then(extract_context)
+                        .map(|t| agy_inject(&t))
+                        .unwrap_or_else(|| "{}".to_string()),
+                )
+            } else {
+                out
+            }
+        }
         "session-end" => {
             if let Some(mut ss) = Session::load(st, &sid) {
                 ss.ended = now;
@@ -186,23 +303,38 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
         "pre-tool" => {
             active(st, &sid, &agent);
             pre_tool(st, &v, &sid, &agent, &agent_type, now);
-            None
+            if agy { Some(agy_allow()) } else { None }
         }
         "post-tool" => {
             active(st, &sid, &agent);
-            post_tool(st, &v, &sid, &agent, &agent_type, &cwd, now)
+            let out = post_tool(st, &v, &sid, &agent, &agent_type, &cwd, now);
+            if agy { Some("{}".to_string()) } else { out }
         }
         "stop" | "subagent-stop" => {
+            if agy {
+                let term = s(&raw, "terminationReason");
+                if (!term.is_empty() && term != "NO_TOOL_CALL") || store::b(&raw, "continuationActive") {
+                    return Some(agy_allow());
+                }
+            }
             if event == "subagent-stop" && agent_type.is_empty() {
                 return None; // Claude Code's own helper agents
             }
             stopped(st, &v, &sid, &agent, &agent_type, now);
             let block = |reason: String| {
-                Value::obj(vec![
-                    ("decision", Value::str("block")),
-                    ("reason", Value::str(reason)),
-                ])
-                .to_json()
+                if agy {
+                    Value::obj(vec![
+                        ("decision", Value::str("continue")),
+                        ("reason", Value::str(reason)),
+                    ])
+                    .to_json()
+                } else {
+                    Value::obj(vec![
+                        ("decision", Value::str("block")),
+                        ("reason", Value::str(reason)),
+                    ])
+                    .to_json()
+                }
             };
             if event != "stop" {
                 return subagent_hold(st, &v, &sid, &agent, now).map(block);
@@ -217,7 +349,7 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
             // The hook form starts a watcher at this very stop: nothing is
             // left unwatched once the agent is quiet.
             if hook_form(&cwd) {
-                return None;
+                return if agy { Some(agy_allow()) } else { None };
             }
             // Nothing is due yet, but once the agent has stopped no hook
             // runs: only a watcher can say that a task went idle (8 Dec: a
@@ -233,19 +365,22 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
                 .collect();
             left.sort();
             if left.is_empty() || watch_running(st, &sid) {
-                return None;
+                return if agy { Some(agy_allow()) } else { None };
             }
             let key = format!("nowatch@{sid}@{}", left.join(","));
             if detect::told(st, &key) {
-                return None;
+                return if agy { Some(agy_allow()) } else { None };
             }
             detect::mark_told(st, &key, now);
             Some(block(format!(
-                "You are stopping with background work still running ({}) and no Vigil watcher: once you stop, nothing tells you if it goes idle or gets stuck. Kill what is no longer needed (`vigil kill <id>`), or run `vigil watch --session {sid}` with run_in_background and then stop: it stays silent while they are busy and finishes with a check-in when one needs your decision.",
+                "You are stopping with background work still running ({}) and no Vigil watcher: once you stop, nothing tells you if it goes idle or gets stuck. Kill what is no longer needed (`vigil kill <id>`), or run `vigil watch --session {sid}` in the background and then stop: it stays silent while they are busy and finishes with a check-in when one needs your decision.",
                 left.join(", ")
             )))
         }
-        "prompt-submit" => {
+        "prompt-submit" | "pre-invocation" => {
+            if agy && raw.get("invocationNum").and_then(Value::as_u64).unwrap_or(0) > 0 {
+                return Some("{}".to_string());
+            }
             let prompt = s(&v, "prompt");
             if let Some((task, status)) = notification(&prompt) {
                 if let Some(mut g) = store::safe_name(&task)
@@ -258,7 +393,16 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
                 }
             }
             active(st, &sid, "main");
-            hook_checkin(st, &sid, &cwd, now, false).map(|t| context("UserPromptSubmit", &t))
+            let check = hook_checkin(st, &sid, &cwd, now, false);
+            if agy {
+                Some(
+                    check
+                        .map(|t| agy_inject(&t))
+                        .unwrap_or_else(|| "{}".to_string()),
+                )
+            } else {
+                check.map(|t| context("UserPromptSubmit", &t))
+            }
         }
         _ => None,
     }
@@ -418,18 +562,18 @@ fn session_start(st: &Store, sid: &str, cwd: &str, now: u64) -> Option<String> {
     Some(context("SessionStart", &text))
 }
 
-/// The tools that run a shell command: `Bash` everywhere, and `PowerShell`
-/// where Claude Code offers it (Windows).
+/// The tools that run a shell command: `Bash` and `PowerShell` (Claude Code)
+/// and `run_command` (AGY).
 fn shell_tool(tool: &str) -> bool {
-    tool == "Bash" || tool == "PowerShell"
+    tool == "Bash" || tool == "PowerShell" || tool == "run_command"
 }
 
 /// The command leaves a child running that it does not wait for. PowerShell
 /// is not read as a shell language: there only `Start-Process` counts.
 fn detaches(tool: &str, cmd: &str) -> bool {
-    if tool == "PowerShell" {
+    if tool == "PowerShell" || (tool == "run_command" && cfg!(windows)) {
         let c = cmd.to_ascii_lowercase();
-        c.contains("start-process") && !c.contains("-wait")
+        (c.contains("start-process") && !c.contains("-wait")) || shell::detaches(cmd)
     } else {
         shell::detaches(cmd)
     }
