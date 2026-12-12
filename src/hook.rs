@@ -281,7 +281,7 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
     let cwd = s(&v, "cwd");
     match event {
         "session-start" => {
-            let out = session_start(st, &sid, &cwd, now);
+            let out = session_start(st, &sid, &cwd, now, agy);
             if agy {
                 Some(
                     out.as_deref()
@@ -307,7 +307,7 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
         }
         "post-tool" => {
             active(st, &sid, &agent);
-            let out = post_tool(st, &v, &sid, &agent, &agent_type, &cwd, now);
+            let out = post_tool(st, &v, &sid, &agent, &agent_type, &cwd, now, agy);
             if agy { Some("{}".to_string()) } else { out }
         }
         "stop" | "subagent-stop" => {
@@ -341,15 +341,15 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
             }
             // The main agent is about to stop: what is due a decision is
             // said now, once, instead of waiting for someone to look.
-            if let Some(t) = hook_checkin(st, &sid, &cwd, now, true) {
+            if let Some(t) = hook_checkin(st, &sid, &cwd, now, true, agy) {
                 return Some(block(format!(
                     "Before you stop, decide these (kill what is stuck or no longer needed; `vigil expect` or `vigil keep` what should go on):\n\n{t}"
                 )));
             }
             // The hook form starts a watcher at this very stop: nothing is
-            // left unwatched once the agent is quiet.
-            if hook_form(&cwd) {
-                return if agy { Some(agy_allow()) } else { None };
+            // left unwatched once the agent is quiet. AGY has no asyncRewake hook.
+            if !agy && hook_form(&cwd) {
+                return None;
             }
             // Nothing is due yet, but once the agent has stopped no hook
             // runs: only a watcher can say that a task went idle (8 Dec: a
@@ -393,7 +393,7 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
                 }
             }
             active(st, &sid, "main");
-            let check = hook_checkin(st, &sid, &cwd, now, false);
+            let check = hook_checkin(st, &sid, &cwd, now, false, agy);
             if agy {
                 Some(
                     check
@@ -477,7 +477,7 @@ fn ensure_session(st: &Store, sid: &str, cwd: &str, now: u64) -> Session {
     s
 }
 
-fn session_start(st: &Store, sid: &str, cwd: &str, now: u64) -> Option<String> {
+fn session_start(st: &Store, sid: &str, cwd: &str, now: u64, agy: bool) -> Option<String> {
     let c = claude_ancestor();
     let mut s = Session::load(st, sid).unwrap_or(Session {
         id: sid.to_string(),
@@ -498,7 +498,7 @@ fn session_start(st: &Store, sid: &str, cwd: &str, now: u64) -> Option<String> {
             st.remove("calls", &name);
         }
     }
-    let mut text = watch_line(hook_form(cwd), sid);
+    let mut text = watch_line(!agy && hook_form(cwd), sid);
     // What this session itself still has running, and when this was said:
     // a resumed session needs to know, and Claude Code was seen to leave
     // out a start line identical to one already in the conversation (8
@@ -571,7 +571,10 @@ fn shell_tool(tool: &str) -> bool {
 /// The command leaves a child running that it does not wait for. PowerShell
 /// is not read as a shell language: there only `Start-Process` counts.
 fn detaches(tool: &str, cmd: &str) -> bool {
-    if tool == "PowerShell" || (tool == "run_command" && cfg!(windows)) {
+    if tool == "PowerShell" {
+        let c = cmd.to_ascii_lowercase();
+        c.contains("start-process") && !c.contains("-wait")
+    } else if tool == "run_command" && cfg!(windows) {
         let c = cmd.to_ascii_lowercase();
         (c.contains("start-process") && !c.contains("-wait")) || shell::detaches(cmd)
     } else {
@@ -653,7 +656,7 @@ fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now
             ]),
         );
     }
-    if !background && tool == "Bash" && shell::is_wait_at(&cmd, &s(v, "cwd")) {
+    if !background && (tool == "Bash" || tool == "run_command") && shell::is_wait_at(&cmd, &s(v, "cwd")) {
         let mut w = Waiter::load(st, sid, agent);
         w.agent_type = agent_type.to_string();
         w.in_wait_id = tid;
@@ -663,6 +666,7 @@ fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn post_tool(
     st: &Store,
     v: &Value,
@@ -671,6 +675,7 @@ fn post_tool(
     agent_type: &str,
     cwd: &str,
     now: u64,
+    agy: bool,
 ) -> Option<String> {
     let tool = s(v, "tool_name");
     let input = v.get("tool_input").cloned().unwrap_or(Value::Null);
@@ -826,14 +831,14 @@ fn post_tool(
         if let Some(mut s0) = Session::load(st, sid) {
             // The hook form starts the watcher beside this hook: nothing to
             // ask of the agent.
-            if !s0.nudged && !watch_running(st, sid) && !hook_form(cwd) {
+            if !s0.nudged && !watch_running(st, sid) && (agy || !hook_form(cwd)) {
                 s0.nudged = true;
                 let _ = s0.save(st);
                 lines.push(WATCH_LINE.replace("{sid}", sid));
             }
         }
     }
-    if let Some(t) = hook_checkin(st, sid, cwd, now, false) {
+    if let Some(t) = hook_checkin(st, sid, cwd, now, false, agy) {
         lines.push(t);
     }
     (!lines.is_empty()).then(|| context("PostToolUse", &lines.join("\n\n")))
@@ -1284,7 +1289,14 @@ pub fn watch_running(st: &Store, sid: &str) -> bool {
 
 /// Check-ins for an active main agent when no watcher is running: sample
 /// this session's groups, at most once a minute, and tell what is due.
-fn hook_checkin(st: &Store, sid: &str, cwd: &str, now: u64, at_stop: bool) -> Option<String> {
+fn hook_checkin(
+    st: &Store,
+    sid: &str,
+    cwd: &str,
+    now: u64,
+    at_stop: bool,
+    agy: bool,
+) -> Option<String> {
     if watch_running(st, sid) {
         return None;
     }
@@ -1335,7 +1347,7 @@ fn hook_checkin(st: &Store, sid: &str, cwd: &str, now: u64, at_stop: bool) -> Op
     if found.is_empty() {
         return None;
     }
-    let form = if hook_form(cwd) {
+    let form = if !agy && hook_form(cwd) {
         evidence::Watcher::ByHook
     } else {
         evidence::Watcher::ByHand
@@ -1419,5 +1431,124 @@ mod tests {
         let a = Window::of(&records[0].1, &records);
         assert_eq!((a.until, a.next_mark), (130, 0));
         assert!(a.holds_group(1));
+    }
+
+    #[test]
+    fn agy_hooks_follow_protojson_and_detect_run_command() {
+        let dir = std::env::temp_dir().join(format!("vigil-agy-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = super::Store::at(&dir);
+        let proj = dir.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let proj_str = proj.display().to_string();
+
+        // Even if a project .claude/settings.json enables Claude's asyncRewake
+        // hook form, AGY has no asyncRewake hooks and must not claim it does.
+        let claude_dir = proj.join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"vigil hook watch","asyncRewake":true}]}]}}"#,
+        )
+        .unwrap();
+
+        let start_in = Value::obj(vec![
+            ("hookEventName", Value::str("SessionStart")),
+            ("conversationId", Value::str("conv-agy-1")),
+            ("workspacePaths", Value::Array(vec![Value::str(&proj_str)])),
+        ])
+        .to_json();
+        let start_out = super::handle(&st, "session-start", &start_in).unwrap();
+        let start_doc = crate::json::parse(&start_out).unwrap();
+        let msg = start_doc
+            .get("injectSteps")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|s| s.get("systemMessage"))
+            .and_then(|s| s.get("systemMessage"))
+            .and_then(Value::as_str)
+            .expect("double-nested injectSteps.systemMessage.systemMessage");
+        assert!(msg.contains("vigil watch --session conv-agy-1"), "{msg}");
+        assert!(!msg.contains("Do not run `vigil watch` yourself"), "{msg}");
+
+        // PreToolUse for run_command returns decision: allow and records wait state.
+        let pre_in = Value::obj(vec![
+            ("hookEventName", Value::str("PreToolUse")),
+            ("conversationId", Value::str("conv-agy-1")),
+            ("cwd", Value::str(&proj_str)),
+            (
+                "toolCall",
+                Value::obj(vec![
+                    ("id", Value::str("call-1")),
+                    ("name", Value::str("run_command")),
+                    (
+                        "args",
+                        Value::obj(vec![
+                            ("CommandLine", Value::str("until [ -f done ]; do sleep 1; done")),
+                            ("toolSummary", Value::str("Wait for done")),
+                        ]),
+                    ),
+                ]),
+            ),
+        ])
+        .to_json();
+        let pre_out = super::handle(&st, "pre-tool", &pre_in).unwrap();
+        assert_eq!(
+            crate::json::parse(&pre_out)
+                .unwrap()
+                .get("decision")
+                .and_then(Value::as_str),
+            Some("allow")
+        );
+        let waiter = crate::model::Waiter::load(&st, "conv-agy-1", "main");
+        assert_eq!(waiter.in_wait_id, "call-1");
+
+        // PostToolUse returns strict empty protojson `{}` and clears wait state.
+        let post_out = super::handle(&st, "post-tool", &pre_in).unwrap();
+        assert_eq!(post_out, "{}");
+        let waiter = crate::model::Waiter::load(&st, "conv-agy-1", "main");
+        assert!(waiter.in_wait_id.is_empty());
+
+        // PreInvocation skips follow-up model calls (`invocationNum > 0`).
+        let pre_inv = Value::obj(vec![
+            ("hookEventName", Value::str("PreInvocation")),
+            ("conversationId", Value::str("conv-agy-1")),
+            ("invocationNum", Value::uint(2)),
+        ])
+        .to_json();
+        assert_eq!(
+            super::handle(&st, "pre-invocation", &pre_inv).as_deref(),
+            Some("{}")
+        );
+
+        // Stop allows on USER_CANCELED or continuationActive.
+        for extra in [
+            ("terminationReason", Value::str("USER_CANCELED")),
+            ("continuationActive", Value::Bool(true)),
+            ("terminationReason", Value::str("NO_TOOL_CALL")),
+        ] {
+            let stop_in = Value::obj(vec![
+                ("hookEventName", Value::str("Stop")),
+                ("conversationId", Value::str("conv-agy-1")),
+                ("cwd", Value::str(&proj_str)),
+                extra,
+            ])
+            .to_json();
+            let stop_out = super::handle(&st, "stop", &stop_in).unwrap();
+            assert_eq!(
+                crate::json::parse(&stop_out)
+                    .unwrap()
+                    .get("decision")
+                    .and_then(Value::as_str),
+                Some("allow")
+            );
+        }
+
+        // PowerShell's call operator `&` is not a POSIX background detach.
+        assert!(!super::detaches("PowerShell", r#"& "C:\tools\app.exe""#));
+        assert!(super::detaches("PowerShell", "Start-Process app.exe"));
+        assert!(super::detaches("run_command", "sleep 30 &"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -32,9 +32,9 @@ Usage:
                           announce in its output, TERM, KILL after 2 s, prove gone
   vigil scan [--json]     register task shells, detached children and unmarked
                           leftovers the hooks did not (works without hooks)
-  vigil hook EVENT        Claude Code hook input on stdin (session-start,
+  vigil hook EVENT        Claude Code / AGY hook input on stdin (session-start,
                           session-end, pre-tool, post-tool, stop, subagent-stop,
-                          prompt-submit); prints hook output or {}
+                          prompt-submit, pre-invocation); prints hook output or {}
   vigil hook watch [--for DURATION]
                           the watcher as an asyncRewake hook: exits 0 in silence
                           when all ended cleanly, 2 with the check-in when one is
