@@ -1,23 +1,38 @@
 //! The only OS calls in Vigil. Every other module is plain std.
 //!
-//! macOS is implemented first (SPEC.md section 14). Other platforms compile
-//! against [`unsupported`], whose calls return an error that names the
-//! platform, so a caller always reports it instead of reading it as "no
-//! processes".
+//! macOS, Linux and 64-bit Windows are implemented (SPEC.md section 14).
+//! Other platforms compile against [`unsupported`], whose calls return an
+//! error that names the platform, so a caller always reports it instead of
+//! reading it as "no processes".
+
+pub mod procfs;
 
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
 #[cfg(all(windows, target_pointer_width = "64"))]
 mod windows;
 #[cfg(all(windows, target_pointer_width = "64"))]
 pub use windows::*;
 
-#[cfg(not(any(target_os = "macos", all(windows, target_pointer_width = "64"))))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, target_pointer_width = "64")
+)))]
 mod unsupported;
-#[cfg(not(any(target_os = "macos", all(windows, target_pointer_width = "64"))))]
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    all(windows, target_pointer_width = "64")
+)))]
 pub use unsupported::*;
 
 /// One process, as listed by the OS.

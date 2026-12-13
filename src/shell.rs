@@ -138,7 +138,7 @@ pub fn ends_in_sleep(cmd: &str) -> bool {
         return false;
     };
     if t[i] != "sleep" {
-        return false;
+        return crate::shell_ps::ends_in_start_sleep(cmd);
     }
     let before = t[..i].iter().rev().find(|w| is_operator(w));
     !before.is_some_and(|op| op == "|" || op == "|&")
@@ -160,6 +160,7 @@ pub fn cd_dirs(cmd: &str) -> Vec<String> {
             }
         }
     }
+    out.extend(crate::shell_ps::cd_dirs(cmd));
     out
 }
 
@@ -207,7 +208,7 @@ pub fn runs_vigil_watch(cmd: &str) -> bool {
 /// `/x/run.sh`): a small regular file, read, never run. Agents write their
 /// polls into scripts too (adversarial run 2, 6 Dec: `bash wait-for-done.sh`
 /// polled at about 1 % of a core and read as busy).
-fn script_text(t: &[String], base: &str) -> Vec<String> {
+fn script_text(cmd: &str, t: &[String], base: &str) -> Vec<String> {
     const MAX: u64 = 64 * 1024;
     let shells = ["sh", "bash", "zsh", "dash", "ksh"];
     let mut paths = Vec::new();
@@ -232,6 +233,7 @@ fn script_text(t: &[String], base: &str) -> Vec<String> {
             paths.push(t[i].clone());
         }
     }
+    paths.extend(crate::shell_ps::script_paths(cmd));
     paths
         .into_iter()
         .filter_map(|p| {
@@ -303,8 +305,11 @@ fn layers_into(cmd: &str, cwd: &str, depth: usize, out: &mut Vec<String>) {
     }
     let t = tokens(cmd);
     let base = folder_after_cds(cmd, cwd);
-    for text in script_text(&t, &base) {
+    for text in script_text(cmd, &t, &base) {
         layers_into(&text, &base, depth + 1, out);
+    }
+    for inner in crate::shell_ps::unwrap_commands(cmd) {
+        layers_into(&inner, &base, depth + 1, out);
     }
     for (i, w) in t.iter().enumerate() {
         if w == "-c" && i > 0 && t[i - 1].ends_with("sh") {
@@ -395,6 +400,7 @@ fn is_wait_flat(cmd: &str) -> bool {
                         || w == "--follow"
                 })
             })
+        || crate::shell_ps::is_wait_flat(cmd)
 }
 
 /// The remote watcher the command runs, if any: `gh run watch` or `gh pr
@@ -435,8 +441,13 @@ pub fn remote_watch(cmd: &str) -> Option<&'static str> {
 /// (`sleep 150 && gh pr checks 7`, `sleep 120; tail log`), in Bash, or
 /// PowerShell's `Start-Sleep`. Run again and again it is polling.
 pub fn is_timer(cmd: &str) -> bool {
-    let lower = cmd.to_ascii_lowercase();
-    if lower.trim_start().starts_with("start-sleep") {
+    if crate::shell_ps::is_timer(cmd) {
+        return true;
+    }
+    if crate::shell_ps::unwrap_commands(cmd)
+        .iter()
+        .any(|inner| crate::shell_ps::is_timer(inner))
+    {
         return true;
     }
     let t = tokens(cmd);
@@ -652,7 +663,7 @@ fn file_wait_flat(cmd: &str, env: Option<Env>) -> Option<FileWait> {
             });
         }
     }
-    None
+    crate::shell_ps::file_wait_flat(cmd, env)
 }
 
 /// Whether a basic-regex pattern is plain text (then a substring search is
@@ -961,5 +972,142 @@ mod tests {
         assert!(super::is_poll("gh run watch 5", ""));
         assert!(!super::is_poll("cargo test", ""));
         assert!(!super::is_poll("vigil watch --session s", ""));
+    }
+
+    #[test]
+    fn powershell_waits_timers_and_file_waits() {
+        // Wait-Process and Wait-Job.
+        assert!(is_wait("Wait-Process -Id 1234"));
+        assert!(is_wait("wait-process -Name cargo -Timeout 300"));
+        assert!(is_wait("Get-Process node | Wait-Process"));
+        assert!(is_wait("Wait-Job -Name build"));
+        assert!(is_wait(
+            "powershell -NoProfile -Command \"Wait-Process -Id 99\""
+        ));
+
+        // Start-Sleep polling loops and timers.
+        assert!(is_wait(
+            "while (-not (Test-Path dist/ready)) { Start-Sleep -Seconds 2 }"
+        ));
+        assert!(is_wait("while (!(Test-Path ready.flag)) { Start-Sleep 2 }"));
+        assert!(is_wait("while(!Test-Path ready.flag){Start-Sleep 2}"));
+        assert!(is_wait(
+            "do { Start-Sleep -Seconds 2 } until (Test-Path out.txt)"
+        ));
+        assert!(is_wait(
+            "for ($i = 0; $i -lt 60; $i++) { if (Test-Path ready) { break }; Start-Sleep -Seconds 2 }"
+        ));
+        assert!(is_wait(
+            "1..60 | ForEach-Object { if (Select-String -Path out.log -Pattern DONE -Quiet) { break }; Start-Sleep 2 }"
+        ));
+        assert!(is_timer("Start-Sleep -Seconds 120; Get-Content x.log"));
+        assert!(is_timer("Start-Sleep 30"));
+        assert!(is_timer("start-sleep -s 15"));
+        assert!(is_timer("Start-Sleep -Milliseconds 15000"));
+        assert!(is_timer("pwsh -Command \"Start-Sleep -Seconds 60\""));
+        assert!(!is_timer(
+            "Start-Sleep -Seconds 2; Invoke-RestMethod http://localhost:5173"
+        ));
+        assert!(is_poll("Start-Sleep -Seconds 60; Get-Content out.log", ""));
+        assert!(ends_in_sleep("cargo build; Start-Sleep -Seconds 300"));
+        assert!(!ends_in_sleep("Get-Content x.log | Start-Sleep 30"));
+
+        // Select-String polling loops and Get-Content -Wait.
+        assert!(is_wait(
+            "while (-not (Select-String -Path logs/ingest.log -Pattern 'INGEST DONE' -Quiet)) { Start-Sleep -Seconds 5 }"
+        ));
+        assert!(is_wait(
+            "do { Start-Sleep 2 } until (Select-String -Pattern 'READY' -Path app.log -Quiet)"
+        ));
+        assert!(is_wait(
+            "Get-Content -Path logs/app.log -Wait | Select-String 'DONE'"
+        ));
+        assert!(is_wait("gc logs/app.log -Tail 0 -Wait"));
+        assert!(is_wait(
+            "pwsh -c \"while (-not (Select-String -Path out.log -Pattern DONE -Quiet)) { Start-Sleep 2 }\""
+        ));
+
+        // FileWait extraction for Select-String and Test-Path loops.
+        assert_eq!(
+            file_wait("while (-not (Select-String -Path logs/ingest.log -Pattern 'INGEST DONE' -Quiet)) { Start-Sleep -Seconds 5 }"),
+            Some(FileWait {
+                pattern: "INGEST DONE".into(),
+                files: vec!["logs/ingest.log".into()],
+            })
+        );
+        assert_eq!(
+            file_wait("Get-Content -Path logs/app.log -Wait | Select-String -Pattern 'READY'"),
+            Some(FileWait {
+                pattern: "READY".into(),
+                files: vec!["logs/app.log".into()],
+            })
+        );
+        assert_eq!(
+            file_wait("while (!(Test-Path dist/ready)) { Start-Sleep 2 }"),
+            Some(FileWait {
+                pattern: String::new(),
+                files: vec!["dist/ready".into()],
+            })
+        );
+        assert_eq!(
+            file_wait("do { Start-Sleep 2 } until (Test-Path out.txt)"),
+            Some(FileWait {
+                pattern: String::new(),
+                files: vec!["out.txt".into()],
+            })
+        );
+        // Negated / disappearance waits stay unjudged for cannot-arrive.
+        assert_eq!(
+            file_wait("while (Test-Path lock.pid) { Start-Sleep 1 }"),
+            None
+        );
+        assert_eq!(
+            file_wait("while (-not (Select-String -Path a.log -Pattern DONE -NotMatch -Quiet)) { Start-Sleep 1 }"),
+            None
+        );
+        let env = |n: &str| match n {
+            "TEMP" => Some(r"C:\Temp".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            file_wait_env(
+                "while (-not (Select-String -Path \"$env:TEMP\\out.log\" -Pattern DONE -Quiet)) { Start-Sleep 2 }",
+                "",
+                &env
+            ),
+            Some(FileWait {
+                pattern: "DONE".into(),
+                files: vec![r"C:\Temp\out.log".into()],
+            })
+        );
+
+        // Non-waits and comments must NOT trigger false positives.
+        assert!(!is_wait("Select-String -Path src/lib.rs -Pattern fn"));
+        assert!(!is_wait("Get-Content -Path build.log -Tail 20"));
+        assert!(!is_wait("echo Wait-Process"));
+        assert!(!is_wait("Write-Output 'Start-Sleep 60'"));
+        assert!(!is_wait("# Wait-Process -Id 1234"));
+        assert!(!is_wait(
+            "for ($i = 0; $i -lt 10; $i++) { cargo build; Start-Sleep -Seconds 20 }"
+        ));
+
+        // PowerShell Set-Location and .ps1 script file reading.
+        assert_eq!(
+            cd_dirs("Set-Location -Path ./work; Wait-Process -Id 5"),
+            vec!["./work"]
+        );
+        let dir = std::env::temp_dir().join(format!("vigil-ps1-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let script = dir.join("poll.ps1");
+        std::fs::write(
+            &script,
+            "while (-not (Select-String -Path out.log -Pattern DONE -Quiet)) { Start-Sleep 2 }\n",
+        )
+        .unwrap();
+        assert!(is_wait(&format!(
+            "powershell -NoProfile -File \"{}\"",
+            script.display()
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

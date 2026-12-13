@@ -19,6 +19,7 @@ pub mod procs;
 pub mod ready;
 pub mod scan;
 pub mod shell;
+mod shell_ps;
 pub mod store;
 pub mod sys;
 pub mod tools;

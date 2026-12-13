@@ -213,14 +213,22 @@ fn normalize_agy(v: &Value) -> Value {
             let mut input_fields = Vec::new();
             let cmd = {
                 let c = s(args, "CommandLine");
-                if c.is_empty() { s(args, "command") } else { c }
+                if c.is_empty() {
+                    s(args, "command")
+                } else {
+                    c
+                }
             };
             if !cmd.is_empty() {
                 input_fields.push(("command".into(), Value::str(&cmd)));
             }
             let desc = {
                 let d = s(args, "toolSummary");
-                if d.is_empty() { s(args, "description") } else { d }
+                if d.is_empty() {
+                    s(args, "description")
+                } else {
+                    d
+                }
             };
             if !desc.is_empty() {
                 input_fields.push(("description".into(), Value::str(&desc)));
@@ -243,6 +251,51 @@ fn extract_context(reply: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+const AGY_QUEUE_DIR: &str = "agy-queue";
+const AGY_QUEUE_MAX: usize = 16;
+
+/// Store a `post-tool` context message for an AGY conversation so the next
+/// `PreInvocation` hook can deliver it via `injectSteps`.
+fn enqueue_agy(st: &Store, sid: &str, text: &str, now: u64) {
+    let text = text.trim();
+    if text.is_empty() || !store::safe_name(sid) {
+        return;
+    }
+    let mut items = st
+        .read(AGY_QUEUE_DIR, sid)
+        .map(|v| store::strs(&v, "items"))
+        .unwrap_or_default();
+    items.push(text.to_string());
+    if items.len() > AGY_QUEUE_MAX {
+        let drop_n = items.len() - AGY_QUEUE_MAX;
+        items.drain(..drop_n);
+    }
+    let _ = st.write(
+        AGY_QUEUE_DIR,
+        sid,
+        &Value::obj(vec![
+            ("at", Value::uint(now)),
+            ("items", store::str_array(&items)),
+        ]),
+    );
+}
+
+/// Drain and delete any queued AGY messages for `sid`.
+fn drain_agy(st: &Store, sid: &str) -> Vec<String> {
+    if !store::safe_name(sid) {
+        return Vec::new();
+    }
+    let Some(v) = st.read(AGY_QUEUE_DIR, sid) else {
+        return Vec::new();
+    };
+    st.remove(AGY_QUEUE_DIR, sid);
+    store::strs(&v, "items")
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// Run one hook. Returns what to print.
 pub fn run(event: &str, stdin: &str) -> String {
     let st = Store::open();
@@ -262,14 +315,17 @@ pub fn run(event: &str, stdin: &str) -> String {
 fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
     let raw = json::parse(stdin).ok()?;
     let agy = is_agy(&raw);
-    let v = if agy { normalize_agy(&raw) } else { raw.clone() };
+    let v = if agy {
+        normalize_agy(&raw)
+    } else {
+        raw.clone()
+    };
     let sid = s(&v, "session_id");
     if !store::safe_name(&sid) {
-        return agy
-            .then(|| match event {
-                "pre-tool" | "stop" => agy_allow(),
-                _ => "{}".to_string(),
-            });
+        return agy.then(|| match event {
+            "pre-tool" | "stop" => agy_allow(),
+            _ => "{}".to_string(),
+        });
     }
     let now = store::now();
     let agent = match s(&v, "agent_id") {
@@ -303,17 +359,30 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
         "pre-tool" => {
             active(st, &sid, &agent);
             pre_tool(st, &v, &sid, &agent, &agent_type, now);
-            if agy { Some(agy_allow()) } else { None }
+            if agy {
+                Some(agy_allow())
+            } else {
+                None
+            }
         }
         "post-tool" => {
             active(st, &sid, &agent);
             let out = post_tool(st, &v, &sid, &agent, &agent_type, &cwd, now);
-            if agy { Some("{}".to_string()) } else { out }
+            if agy {
+                if let Some(ctx) = out.as_deref().and_then(extract_context) {
+                    enqueue_agy(st, &sid, &ctx, now);
+                }
+                Some("{}".to_string())
+            } else {
+                out
+            }
         }
         "stop" | "subagent-stop" => {
             if agy {
                 let term = s(&raw, "terminationReason");
-                if (!term.is_empty() && term != "NO_TOOL_CALL") || store::b(&raw, "continuationActive") {
+                if (!term.is_empty() && term != "NO_TOOL_CALL")
+                    || store::b(&raw, "continuationActive")
+                {
                     return Some(agy_allow());
                 }
             }
@@ -378,8 +447,17 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
             )))
         }
         "prompt-submit" | "pre-invocation" => {
-            if agy && raw.get("invocationNum").and_then(Value::as_u64).unwrap_or(0) > 0 {
-                return Some("{}".to_string());
+            let mut queued = if agy { drain_agy(st, &sid) } else { Vec::new() };
+            let inv = raw
+                .get("invocationNum")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if agy && inv > 0 {
+                return Some(if queued.is_empty() {
+                    "{}".to_string()
+                } else {
+                    agy_inject(&queued.join("\n\n"))
+                });
             }
             let prompt = s(&v, "prompt");
             if let Some((task, status)) = notification(&prompt) {
@@ -395,11 +473,14 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
             active(st, &sid, "main");
             let check = hook_checkin(st, &sid, &cwd, now, false);
             if agy {
-                Some(
-                    check
-                        .map(|t| agy_inject(&t))
-                        .unwrap_or_else(|| "{}".to_string()),
-                )
+                if let Some(t) = check {
+                    queued.insert(0, t);
+                }
+                Some(if queued.is_empty() {
+                    "{}".to_string()
+                } else {
+                    agy_inject(&queued.join("\n\n"))
+                })
             } else {
                 check.map(|t| context("UserPromptSubmit", &t))
             }
@@ -653,7 +734,7 @@ fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now
             ]),
         );
     }
-    if !background && tool == "Bash" && shell::is_wait_at(&cmd, &s(v, "cwd")) {
+    if !background && shell_tool(&tool) && shell::is_wait_at(&cmd, &s(v, "cwd")) {
         let mut w = Waiter::load(st, sid, agent);
         w.agent_type = agent_type.to_string();
         w.in_wait_id = tid;
@@ -780,7 +861,9 @@ fn post_tool(
         }
         // Polling: a short foreground wait, or a timer put in the
         // background, counted per agent (SPEC.md section 17, 11 Dec).
-        let timer_in_background = store::safe_name(&task) && shell::is_timer(&cmd);
+        let timer_in_background = (store::safe_name(&task)
+            || store::b(&input, "run_in_background"))
+            && shell::is_timer(&cmd);
         let short_wait = call_began > 0
             && now.saturating_sub(call_began) < crate::poll::short()
             && shell::is_poll(&cmd, cwd);
@@ -1419,5 +1502,83 @@ mod tests {
         let a = Window::of(&records[0].1, &records);
         assert_eq!((a.until, a.next_mark), (130, 0));
         assert!(a.holds_group(1));
+    }
+
+    #[test]
+    fn agy_queue_enqueues_and_drains_in_order() {
+        let dir = std::env::temp_dir().join(format!("vigil-agy-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = crate::store::Store::at(&dir);
+        assert!(super::drain_agy(&st, "conv-1").is_empty());
+        super::enqueue_agy(&st, "conv-1", "first nudge", 100);
+        super::enqueue_agy(&st, "conv-1", "second nudge", 110);
+        assert_eq!(
+            super::drain_agy(&st, "conv-1"),
+            vec!["first nudge".to_string(), "second nudge".to_string()]
+        );
+        assert!(super::drain_agy(&st, "conv-1").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agy_post_tool_queues_polling_nudge_for_pre_invocation() {
+        let dir = std::env::temp_dir().join(format!("vigil-agy-poll-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let st = crate::store::Store::at(&dir);
+        let cwd = crate::json::Value::str(dir.display().to_string()).to_json();
+        // Run four short PowerShell waits via AGY `run_command` hooks.
+        for n in 0..4 {
+            let call = format!(
+                r#"{{"hookEventName":"PreToolUse","conversationId":"conv-poll","cwd":{cwd},"toolCall":{{"id":"c-{n}","name":"run_command","args":{{"CommandLine":"Start-Sleep -Seconds 30; Get-Content out.log","toolSummary":"poll"}}}}}}"#
+            );
+            assert_eq!(
+                super::handle(&st, "pre-tool", &call).as_deref(),
+                Some(r#"{"decision":"allow"}"#)
+            );
+            let post = format!(
+                r#"{{"hookEventName":"PostToolUse","conversationId":"conv-poll","cwd":{cwd},"toolCall":{{"id":"c-{n}","name":"run_command","args":{{"CommandLine":"Start-Sleep -Seconds 30; Get-Content out.log","toolSummary":"poll"}}}}}}"#
+            );
+            assert_eq!(
+                super::handle(&st, "post-tool", &post).as_deref(),
+                Some("{}")
+            );
+        }
+        // Next PreInvocation (even mid-turn invocationNum > 0) delivers and drains it.
+        let pre1 = format!(
+            r#"{{"hookEventName":"PreInvocation","conversationId":"conv-poll","cwd":{cwd},"invocationNum":1}}"#
+        );
+        let reply1 = super::handle(&st, "pre-invocation", &pre1).unwrap();
+        let parsed = crate::json::parse(&reply1).unwrap();
+        let msg = parsed
+            .get("injectSteps")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|step| step.get("systemMessage"))
+            .and_then(|m| m.get("systemMessage"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(msg.contains("this is your 4th short wait"), "{reply1}");
+
+        // Second PreInvocation sees an empty queue.
+        let pre2 = format!(
+            r#"{{"hookEventName":"PreInvocation","conversationId":"conv-poll","cwd":{cwd},"invocationNum":2}}"#
+        );
+        assert_eq!(
+            super::handle(&st, "pre-invocation", &pre2).as_deref(),
+            Some("{}")
+        );
+
+        // invocationNum == 0 also drains queued items cleanly.
+        super::enqueue_agy(&st, "conv-poll", "queued before user turn", 200);
+        let pre0 = format!(
+            r#"{{"hookEventName":"PreInvocation","conversationId":"conv-poll","cwd":{cwd},"invocationNum":0,"lastUserInput":"next"}}"#
+        );
+        let reply0 = super::handle(&st, "pre-invocation", &pre0).unwrap();
+        assert!(reply0.contains("queued before user turn"), "{reply0}");
+        assert_eq!(
+            super::handle(&st, "pre-invocation", &pre2).as_deref(),
+            Some("{}")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

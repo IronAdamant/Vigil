@@ -272,6 +272,8 @@ pub fn block(f: &Finding, now: u64) -> String {
     if a.orphaned {
         notes.push(if cfg!(windows) {
             "orphaned (the shell that started it is gone)"
+        } else if cfg!(target_os = "linux") {
+            "orphaned (parent is init)"
         } else {
             "orphaned (parent is launchd)"
         });

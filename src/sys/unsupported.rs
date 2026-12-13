@@ -1,7 +1,7 @@
-//! Platforms Vigil does not support: everything but macOS and 64-bit
-//! Windows. Linux is left to forks (SPEC.md section 14). Every call fails or reports nothing in a way the caller
-//! turns into an error naming the platform; nothing is read as "no
-//! processes".
+//! Platforms Vigil does not support: everything outside macOS, Linux and
+//! 64-bit Windows (SPEC.md section 14). Every call fails or reports nothing
+//! in a way the caller turns into an error naming the platform; nothing is
+//! read as "no processes".
 
 use super::{Fd, ProcInfo, Program, Usage};
 use std::io;
@@ -11,7 +11,7 @@ fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         format!(
-            "vigil cannot read processes on {}; it supports macOS and 64-bit Windows only",
+            "vigil cannot read processes on {}; it supports macOS, Linux and 64-bit Windows",
             std::env::consts::OS
         ),
     )

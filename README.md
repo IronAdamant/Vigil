@@ -45,7 +45,7 @@ There is one exception, for when nobody is left to ask: an hour after a
 session has ended, whatever it left running is cleaned up, unless someone
 marked it to keep.
 
-- **Works on:** macOS and Windows.
+- **Works on:** macOS, Linux, and 64-bit Windows.
 - **Cost:** free and open source, under the MIT licence.
 - **Needs:** Rust, to build it. It is one small program with nothing else
   to install.
@@ -66,11 +66,9 @@ tells the main agent, with evidence. The agent decides; Vigil carries out the
 kill it asks for, announced and proven.
 
 One std-only Rust crate, no dependencies: the `vigil` CLI and the `vigil-mcp`
-stdio server (`vigil mcp` is the same program). macOS and 64-bit Windows.
-Linux is not supported here and is left to forks: there are too many
-distributions to support from one place. It compiles, and says that it
-cannot read processes; `SPEC.md` section 14 lists the Linux calls a fork
-would start from.
+stdio server (`vigil mcp` is the same program). Supports macOS (`libproc`,
+`kqueue`), Linux (`/proc`, `/proc/net/tcp*`, `pidfd_open` and `poll`), and
+64-bit Windows (system process table, PEB, TCP owner tables, process handles).
 `SPEC.md` is the authority.
 
 ## Why
@@ -135,7 +133,7 @@ new connection, and nobody holds the awaited file open for writing.
 cargo install --git https://github.com/IronAdamant/Vigil --locked
 
 # or pinned to the release
-cargo install --git https://github.com/IronAdamant/Vigil --tag v0.2.0 --locked
+cargo install --git https://github.com/IronAdamant/Vigil --tag v0.3.0 --locked
 ```
 
 or from a clone:
@@ -192,6 +190,75 @@ unfinished.
 
 On Windows, give the `PreToolUse` entry the matcher `Bash|PowerShell`:
 Claude Code has both shell tools there.
+
+## Antigravity (AGY) hooks
+
+Vigil detects Antigravity's camelCase protojson hook payloads automatically
+(`conversationId`, `hookEventName`, `toolCall`) without any wrapper script or
+extra flag.
+
+Add a Vigil hook block to your AGY `hooks.json` (for example in an installed
+plugin bundle alongside `plugin.json`, or in your user hooks config):
+
+```json
+{
+  "vigil": {
+    "SessionStart": [
+      { "type": "command", "command": "vigil hook session-start", "timeout": 15 }
+    ],
+    "PreInvocation": [
+      { "type": "command", "command": "vigil hook pre-invocation", "timeout": 15 }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          { "type": "command", "command": "vigil hook pre-tool", "timeout": 10 }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          { "type": "command", "command": "vigil hook post-tool", "timeout": 10 }
+        ]
+      }
+    ],
+    "Stop": [
+      { "type": "command", "command": "vigil hook stop", "timeout": 15 }
+    ]
+  }
+}
+```
+
+How AGY hooks interact with Vigil:
+
+- **`SessionStart`** injects the watcher brief and any leftovers from ended
+  sessions in the workspace via `injectSteps`.
+- **`PreToolUse`** records `run_command` shell calls (including PowerShell
+  waits) and returns `{"decision":"allow"}`.
+- **`PostToolUse`** returns `{}` (AGY does not accept `injectSteps` on
+  `PostToolUse`) and queues any polling nudge, watcher reminder, or check-in
+  per conversation in Vigil's state directory.
+- **`PreInvocation`** drains and delivers queued `PostToolUse` messages via
+  `injectSteps` on the very next model turn (including mid-turn invocations
+  where `invocationNum > 0`), and on `invocationNum == 0` also runs due
+  hook check-ins.
+- **`Stop`** returns `{"decision":"continue","reason":"..."}` once when a
+  decision is due or unwatched background work is still running, and
+  `{"decision":"allow"}` otherwise (or on cancelled / continuation stops).
+
+To expose the eight `vigil_*` MCP tools in AGY, either register the server
+directly:
+
+```sh
+agy mcp add vigil -- vigil-mcp
+```
+
+or let [Mem-Harness](https://github.com/IronAdamant/Mem-Harness) front
+`vigil-mcp` (do not register both, or each tool appears twice). Install the
+hooks above either way: Mem-Harness does not run Vigil's hooks.
 
 ### The watcher
 
@@ -332,17 +399,19 @@ that made it (SPEC.md section 17). What differs from macOS:
   `-NoNewWindow`, `start` in `cmd`) is a group of its own. Left behind by a
   call, it is registered when it runs in the call's folder or carries the
   session's id.
-- PowerShell calls are registered, watched and killed like Bash calls, but
-  PowerShell is not read as a language: a poll loop written in it is judged
-  by its CPU and bytes alone, and "cannot arrive" is found only for waits
-  written for Bash.
+- PowerShell calls are registered, watched and killed like Bash calls. Vigil
+  recognises common PowerShell waits (`Wait-Process`, `Wait-Job`, `Start-Sleep`
+  timers and polling loops, `Select-String` loops, `while (... Test-Path ...)`
+  and `Get-Content ... -Wait`), including `cannot-arrive` checks for
+  `Select-String` file waits.
 - A process suspended as a whole is named as stopped; there is no SIGCONT to
   send it.
 
 ## Limits
 
-- macOS (libproc, kqueue) and 64-bit Windows (the process table, the
-  process environment block, process handles) in this version, no root or
+- macOS (`libproc`, `kqueue`), Linux (`/proc`, `/proc/net/tcp*`,
+  `pidfd_open` + `poll`), and 64-bit Windows (the process table, the process
+  environment block, process handles) in this version, no root or
   administrator needed. Elevated processes and other users' are not read.
 - The hook fields `backgroundTaskId`, `backgroundOutputPath` and
   `background_tasks` are not in Claude Code's public docs (seen in 2.1.337).

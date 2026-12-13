@@ -47,7 +47,8 @@ cargo build --release
 ## Layout
 
 - `src/sys/` the OS layer: `macos.rs` (libproc, `KERN_PROCARGS2`, kqueue
-  `NOTE_EXIT`, `killpg`), `windows.rs` (the system process table, the
+  `NOTE_EXIT`, `killpg`), `linux.rs` + `procfs.rs` (`/proc`, `/proc/net/tcp*`,
+  `pidfd_open` + `poll`, `killpg`), `windows.rs` (the system process table, the
   process environment block, TCP owner tables, process handles,
   `TerminateProcess`; the group is the console, see its header),
   `unsupported.rs` for other platforms.
@@ -56,8 +57,8 @@ cargo build --release
 - `src/model.rs` the records (group, decision, activity, waiter, session);
   `src/store.rs` the state folder.
 - `src/activity.rs` the four signals and the idle clock.
-- `src/shell.rs` reads shell commands: waits, detaching, file waits, Claude's
-  Bash wrapper.
+- `src/shell.rs` + `src/shell_ps.rs` reads Bash and PowerShell commands:
+  waits, detaching, file waits, Claude's Bash wrapper.
 - `src/detect.rs` which check-ins are due; `src/evidence.rs` the evidence
   block and narrower hints; `src/poll.rs` an agent's short waits counted
   (polling), the nudge it gets and the main agent's finding.

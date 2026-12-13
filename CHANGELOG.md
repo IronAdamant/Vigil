@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0 (2026-12-13)
+
+Section 2 evolution (Linux backend, PowerShell wait parser, AGY hook parity):
+
+- Linux platform backend (`src/sys/linux.rs`, `src/sys/procfs.rs`): reads
+  `/proc/<pid>/{stat,cmdline,cwd,io,fd,fdinfo,environ,exe}` and
+  `/proc/net/tcp*` (preferring per-pid `/proc/<pid>/net/tcp*`), waits on
+  process exits via `pidfd_open` + `poll` (with safe fallback on older
+  kernels), and signals processes via `killpg` and `pidfd_send_signal` (with
+  `kill` fallback). Zero third-party crates, std only. Pure-Rust `/proc`
+  parsers are unit-tested across all host OSes; `tests/sys_linux.rs` verifies
+  live processes on Linux.
+- PowerShell wait-pattern recognition (`src/shell.rs`, `src/shell_ps.rs`):
+  recognises `Wait-Process`, `Wait-Job`, `Start-Sleep` timers and loops,
+  `Select-String` polling loops, `while (... Test-Path ...)`,
+  `Get-Content ... -Wait`, `Set-Location`, `.ps1` scripts, and
+  `powershell`/`pwsh -Command` wrappers, including `FileWait` extraction for
+  `cannot-arrive` detection. `PreToolUse` now records waits for `PowerShell`
+  and AGY `run_command` tools as well as `Bash`.
+- AGY `post-tool` queueing (`src/hook.rs`): when `post-tool` produces a
+  polling nudge, watcher reminder, or check-in under AGY, Vigil queues it per
+  conversation under `agy-queue/` (pruned alongside `polls/`) and delivers
+  and drains it as `injectSteps` on the next `PreInvocation` (including
+  mid-turn `invocationNum > 0`) instead of dropping it with `{}`.
+- Documented Antigravity (AGY) `hooks.json` and `agy mcp add` setup in
+  `README.md`, and updated Linux and PowerShell platform notes.
+
 ## 0.2.0 (2026-12-11)
 
 From a two-day run of nine-agent waves (SPEC.md section 17, 10 and 11

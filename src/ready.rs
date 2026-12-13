@@ -18,7 +18,7 @@ pub fn report(st: &Store) -> Value {
             "unsupported",
             format!("cannot read processes on this system: {e}"),
             Value::str(
-                "Vigil reads processes on macOS and 64-bit Windows only; Linux is left to forks (SPEC.md section 14)",
+                "Vigil reads processes on macOS, Linux and 64-bit Windows (SPEC.md section 14)",
             ),
         ),
         (Ok(_), false) => (
@@ -45,7 +45,9 @@ pub fn report(st: &Store) -> Value {
                     match old {
                         0 => String::new(),
                         1 => "; 1 Vigil process runs an older build (vigil list says which)".into(),
-                        n => format!("; {n} Vigil processes run an older build (vigil list says which)"),
+                        n => format!(
+                            "; {n} Vigil processes run an older build (vigil list says which)"
+                        ),
                     }
                 ),
                 Value::Null,
