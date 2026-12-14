@@ -1,7 +1,7 @@
 {
   "name": "@iron_adamant/vigil",
   "version": "0.3.0",
-  "description": "Launcher for the Vigil binary: watches the background processes coding agents start and tells the main agent when one needs a decision. macOS, Linux and 64-bit Windows. The Rust build has no npm dependencies.",
+  "description": "Launcher for the Vigil binary: watches the background processes coding agents start and tells the main agent when one needs a decision. macOS and 64-bit Windows npm binaries (Linux: install from source via Cargo until Linux npm packages ship in v0.3.1). The Rust build has no npm dependencies.",
   "license": "MIT",
   "repository": {
     "type": "git",
