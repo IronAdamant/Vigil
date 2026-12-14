@@ -1645,7 +1645,10 @@ mod tests {
                     (
                         "args",
                         Value::obj(vec![
-                            ("CommandLine", Value::str("until [ -f done ]; do sleep 1; done")),
+                            (
+                                "CommandLine",
+                                Value::str("until [ -f done ]; do sleep 1; done"),
+                            ),
                             ("toolSummary", Value::str("Wait for done")),
                         ]),
                     ),
