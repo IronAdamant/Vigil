@@ -382,10 +382,19 @@ fn command_words(t: &[String]) -> Vec<usize> {
     out
 }
 
-fn is_wait_flat(cmd: &str) -> bool {
-    if crate::shell_ps::is_powershell_syntax(cmd) {
-        return crate::shell_ps::is_wait_flat(cmd);
+/// True when `cmd` is a wait under a specific shell tool (`Bash` uses POSIX
+/// only; `PowerShell` uses PowerShell only; other tools auto-detect).
+pub fn is_wait_for(tool: &str, cmd: &str, cwd: &str) -> bool {
+    match tool {
+        "Bash" => layers(cmd, cwd).iter().any(|c| is_wait_posix_flat(c)),
+        "PowerShell" => layers(cmd, cwd)
+            .iter()
+            .any(|c| crate::shell_ps::is_wait_flat(c)),
+        _ => is_wait_at(cmd, cwd),
     }
+}
+
+fn is_wait_posix_flat(cmd: &str) -> bool {
     let t = tokens(cmd);
     let pos = command_words(&t);
     let has = |w: &str| pos.iter().any(|&i| t[i] == w);
@@ -410,7 +419,13 @@ fn is_wait_flat(cmd: &str) -> bool {
                         || w == "--follow"
                 })
             })
-        || crate::shell_ps::is_wait_flat(cmd)
+}
+
+fn is_wait_flat(cmd: &str) -> bool {
+    if crate::shell_ps::is_powershell_syntax(cmd) {
+        return crate::shell_ps::is_wait_flat(cmd);
+    }
+    is_wait_posix_flat(cmd) || crate::shell_ps::is_wait_flat(cmd)
 }
 
 /// The remote watcher the command runs, if any: `gh run watch` or `gh pr
@@ -483,6 +498,12 @@ pub fn is_timer(cmd: &str) -> bool {
 
 /// The shortest `sleep` that makes a command a timer, seconds.
 pub const TIMER_SECS: u64 = 10;
+
+/// Tool-aware [`is_poll`]: respects `Bash` (POSIX) vs `PowerShell`.
+pub fn is_poll_for(tool: &str, cmd: &str, cwd: &str) -> bool {
+    !runs_vigil_watch(cmd)
+        && (is_timer(cmd) || remote_watch(cmd).is_some() || is_wait_for(tool, cmd, cwd))
+}
 
 /// A command an agent runs to pass the time until something happens: a wait
 /// (`is_wait_at`), a timer (`is_timer`) or a remote watcher. A short one run

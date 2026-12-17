@@ -158,6 +158,9 @@ fn q5_busy_grandchild_in_own_group_writing_own_log_keeps_parent_busy() {
     }
     let t0 = Instant::now();
     let (_, stale_out, _) = run_vigil(&state, &dir, &["stale", "--session", "sess-q5"], None);
+    // Wait a full sample window before `list` so a wall-clock second tick cannot
+    // sample a <240ms slice during `stall light`'s sleep phase.
+    std::thread::sleep(Duration::from_millis(1100));
     let (_, list_out, _) = run_vigil(&state, &dir, &["list", "--json"], None);
     assert!(
         t0.elapsed() < Duration::from_secs(10),
@@ -1057,6 +1060,331 @@ fn p1_old_unsampled_session_pruned_and_ended_subagent_monitor_not_waiting() {
     assert_eq!(
         rows[0].get("state").and_then(|x| x.as_str()),
         Some("ended (agent stopped)")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p2_agy_is_daemon_concurrent_quoted_relative_ampersand_and_delayed() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-p2-daemon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("dir with spaces");
+    let state = root.join("state");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let local_stall = dir.join(if cfg!(windows) { "stall.exe" } else { "stall" });
+    std::fs::copy(stall_exe(), &local_stall).unwrap();
+
+    let spawn_stall = |marker: &str| -> TreeGuard {
+        let mut cmd = Command::new(&local_stall);
+        cmd.args(["light", marker])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        TreeGuard {
+            child: cmd.spawn().unwrap(),
+        }
+    };
+
+    // 1. Two concurrent identical daemons.
+    let g1 = spawn_stall("p2-same");
+    let g2 = spawn_stall("p2-same");
+    // 2. Quoted path with spaces, `& "path"`, and relative `.\stall.exe`.
+    let _g_space = spawn_stall("p2-space");
+    let _g_amp = spawn_stall("p2-amp");
+    let _g_rel = spawn_stall("p2-rel");
+    // 3. Delayed PostToolUse (>2s after spawn, simulating WaitMsBeforeAsync=3500ms).
+    let _g_delay = spawn_stall("p2-delay");
+    std::thread::sleep(Duration::from_millis(3200));
+
+    let cwd_j = vigil::json::Value::str(dir.display().to_string()).to_json();
+    let path_str = local_stall.display().to_string();
+    let post_daemon = |id: &str, cmdline: &str| {
+        let cmd_j = vigil::json::Value::str(cmdline).to_json();
+        let body = format!(
+            r#"{{"hookEventName":"PostToolUse","conversationId":"conv-p2","cwd":{cwd_j},"toolCall":{{"id":"{id}","name":"run_command","args":{{"CommandLine":{cmd_j},"toolSummary":"daemon","IsDaemon":true}}}}}}"#
+        );
+        run_vigil(&state, &dir, &["hook", "post-tool"], Some(&body));
+    };
+
+    let same_cmd = format!("\"{path_str}\" light p2-same");
+    post_daemon("d1", &same_cmd);
+    post_daemon("d2", &same_cmd);
+    post_daemon("dspace", &format!("\"{path_str}\" light p2-space"));
+    post_daemon("damp", &format!("& \"{path_str}\" light p2-amp"));
+    let rel_cmd = if cfg!(windows) {
+        r".\stall.exe light p2-rel"
+    } else {
+        "./stall light p2-rel"
+    };
+    post_daemon("drel", rel_cmd);
+    post_daemon("ddelay", &format!("\"{path_str}\" light p2-delay"));
+
+    let (_, list_out, _) = run_vigil(&state, &dir, &["list", "--json"], None);
+    let v = vigil::json::parse(&list_out).unwrap();
+    let rows = v.get("groups").and_then(|g| g.as_array()).unwrap();
+    let pgid_of = |id: &str| -> u64 {
+        rows.iter()
+            .find(|r| r.get("id").and_then(|x| x.as_str()) == Some(id))
+            .and_then(|r| r.get("pgid").and_then(|x| x.as_u64()))
+            .unwrap_or(0)
+    };
+    let p1 = pgid_of("agy-d1");
+    let p2 = pgid_of("agy-d2");
+    assert!(
+        p1 > 0 && p2 > 0 && p1 != p2,
+        "concurrent daemons collided: {list_out}"
+    );
+    assert!(
+        pgid_of("agy-dspace") > 0,
+        "quoted path with spaces failed: {list_out}"
+    );
+    assert!(pgid_of("agy-damp") > 0, "& quoted path failed: {list_out}");
+    assert!(pgid_of("agy-drel") > 0, "relative path failed: {list_out}");
+    assert!(
+        pgid_of("agy-ddelay") > 0,
+        ">2s WaitMsBeforeAsync failed: {list_out}"
+    );
+
+    // Killing agy-d2 kills only its pid and leaves the other concurrent daemon alive.
+    let (code, kout, kerr) = run_vigil(&state, &dir, &["kill", "agy-d2"], None);
+    assert_eq!(code, 0, "{kout}{kerr}");
+    let alive1 = vigil::sys::alive(g1.child.id() as i32);
+    let alive2 = vigil::sys::alive(g2.child.id() as i32);
+    assert!(
+        alive1 ^ alive2,
+        "expected exactly one of d1/d2 alive: alive1={alive1} alive2={alive2}"
+    );
+    drop(g1);
+    drop(g2);
+    drop(_g_space);
+    drop(_g_amp);
+    drop(_g_rel);
+    drop(_g_delay);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p2_powershell_allman_backtick_and_bash_heredoc_wait_dispatch() {
+    use vigil::shell::{is_wait, is_wait_for};
+
+    // PowerShell non-waits that must NOT leak into POSIX wait detection.
+    let ps_non_waits = [
+        "do\n{\n  cargo test\n}\nuntil ($LASTEXITCODE -eq 0)",
+        "do {\n  cargo test\n}\nuntil\n($LASTEXITCODE -eq 0)",
+        "Write-Host \"a `\"; wait; `\" b\"",
+    ];
+    for cmd in ps_non_waits {
+        assert!(!is_wait(cmd), "PS non-wait leaked:\n{cmd}");
+        assert!(
+            !is_wait_for("PowerShell", cmd, ""),
+            "PS tool leaked:\n{cmd}"
+        );
+    }
+
+    // Bash waits containing `<#`, `@'`, or `do {` in strings/heredocs/args must STILL be waits.
+    let bash_waits = [
+        r#"echo "tag \"<# x #>\"" && wait $pid"#,
+        "cat <<'EOF'\n<#\nhello\n#>\nEOF\nwait $pid",
+        "cat <<'EOF'\n@'\nhello\n'@\nEOF\nwait $pid",
+        "echo do { x } && echo until (y) && wait $pid",
+    ];
+    for cmd in bash_waits {
+        assert!(is_wait(cmd), "Bash wait missed in auto:\n{cmd}");
+        assert!(
+            is_wait_for("Bash", cmd, ""),
+            "Bash wait missed for Bash tool:\n{cmd}"
+        );
+    }
+
+    // Verify through PreToolUse hook for both AGY run_command and Claude Bash.
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-p2-disp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    let dir = root.join("project");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let st = vigil::store::Store::at(&state);
+    let cwd_j = vigil::json::Value::str(dir.display().to_string()).to_json();
+
+    for (i, cmd) in ps_non_waits.iter().enumerate() {
+        let cmd_j = vigil::json::Value::str(*cmd).to_json();
+        let pre = format!(
+            r#"{{"hookEventName":"PreToolUse","conversationId":"conv-nw","cwd":{cwd_j},"toolCall":{{"id":"nw-{i}","name":"run_command","args":{{"CommandLine":{cmd_j},"toolSummary":"run"}}}}}}"#
+        );
+        run_vigil(&state, &dir, &["hook", "pre-tool"], Some(&pre));
+        assert!(vigil::model::Waiter::load(&st, "conv-nw", "main")
+            .in_wait_id
+            .is_empty());
+    }
+    for (i, cmd) in bash_waits.iter().enumerate() {
+        let cmd_j = vigil::json::Value::str(*cmd).to_json();
+        let pre = format!(
+            r#"{{"session_id":"sess-bw","cwd":{cwd_j},"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"bw-{i}","tool_input":{{"command":{cmd_j}}}}}"#
+        );
+        run_vigil(&state, &dir, &["hook", "pre-tool"], Some(&pre));
+        assert_eq!(
+            vigil::model::Waiter::load(&st, "sess-bw", "main").in_wait_id,
+            format!("bw-{i}"),
+            "Bash wait missed in PreToolUse:\n{cmd}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p2_prune_old_ended_sessions_with_pgid_and_future_monitor_under_scoped_list() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-p2-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let st = vigil::store::Store::at(&state);
+
+    let now = 2_000_000_000u64;
+    let old = now - 10 * 86_400;
+
+    // 1. Old ended session with a dead pgid > 0 group whose gone_at was never stamped (0).
+    vigil::model::Session {
+        id: "old-pgid".into(),
+        project: "/tmp/p".into(),
+        started: old,
+        ended: old + 60,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+    vigil::model::Group {
+        id: "g-old-pgid".into(),
+        class: "task".into(),
+        kind: "shell".into(),
+        session: "old-pgid".into(),
+        agent: "main".into(),
+        command: "cargo build".into(),
+        registered: old,
+        pgid: 999_991,
+        members: vec![vigil::model::Member {
+            pid: 999_991,
+            start_us: 12_345,
+            start_id: 0,
+        }],
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+
+    // 2. Old ended session with a Monitor whose `expires` is in the future (now + 1d).
+    vigil::model::Session {
+        id: "old-mon-sess".into(),
+        project: "/tmp/p".into(),
+        started: old,
+        ended: old + 60,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+    vigil::model::Group {
+        id: "mon-future-exp".into(),
+        class: "task".into(),
+        kind: "monitor".into(),
+        session: "old-mon-sess".into(),
+        agent: "main".into(),
+        command: "until grep -q DONE x.log; do sleep 2; done".into(),
+        registered: old,
+        expires: now + 86_400,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+
+    // Scoped `list --session other-sess` must still prune both old ended sessions!
+    let o = Command::new(env!("CARGO_BIN_EXE_vigil"))
+        .args(["list", "--session", "other-sess", "--json"])
+        .env("VIGIL_STATE_DIR", &state)
+        .env("VIGIL_NOW", now.to_string())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        vigil::model::Session::load(&st, "old-pgid").is_none(),
+        "old-pgid session was not pruned"
+    );
+    assert!(
+        vigil::model::Group::load(&st, "g-old-pgid").is_none(),
+        "g-old-pgid was not pruned"
+    );
+    assert!(
+        vigil::model::Session::load(&st, "old-mon-sess").is_none(),
+        "old-mon-sess was not pruned"
+    );
+    assert!(
+        vigil::model::Group::load(&st, "mon-future-exp").is_none(),
+        "mon-future-exp was not pruned"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p2_concurrent_expect_preserves_every_decision_log_entry() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-p2-conc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let st = vigil::store::Store::at(&state);
+    vigil::model::Group {
+        id: "tconc".into(),
+        class: "task".into(),
+        kind: "shell".into(),
+        session: "sess-conc".into(),
+        agent: "main".into(),
+        command: "cargo test".into(),
+        registered: vigil::store::now().saturating_sub(60),
+        pgid: 99999,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+
+    let mut handles = Vec::new();
+    for t in 0..4 {
+        let s = state.clone();
+        handles.push(std::thread::spawn(move || {
+            let store = vigil::store::Store::at(&s);
+            for i in 0..10 {
+                vigil::ops::expect(&store, "tconc", "+10m", &format!("w{t}-{i}")).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let d = vigil::model::Decision::load(&st, "tconc");
+    assert_eq!(
+        d.log.len(),
+        40,
+        "lost concurrent decision updates: {}",
+        d.log.len()
+    );
+    // No leftover .tmp or .lock files in decisions/.
+    let leftover: Vec<_> = std::fs::read_dir(state.join("decisions"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp") || n.ends_with(".lock"))
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "leftover temp/lock files: {leftover:?}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }

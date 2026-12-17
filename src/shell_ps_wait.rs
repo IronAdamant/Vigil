@@ -2,7 +2,146 @@
 //! and `$env:` variable expansion for [`crate::shell_ps`].
 
 use crate::shell::{Env, FileWait};
-use crate::shell_ps::{command_words, is_path_flag, is_sep_tok, is_wait_flat, tokens};
+use crate::shell_ps::{command_words, is_path_flag, is_sep_char, is_sep_tok, is_wait_flat, tokens};
+
+/// Skip a POSIX heredoc (`<<'EOF' ... \nEOF` or `<<-EOF ... \nEOF`) in
+/// `chars` if `chars` sits right after `<<`. Returns whether a heredoc was
+/// consumed so `<#` or `@'` inside a Bash heredoc body are never misread.
+fn skip_bash_heredoc(chars: &mut std::iter::Peekable<std::str::Chars>) -> bool {
+    let mut probe = chars.clone();
+    if probe.peek() == Some(&'-') {
+        probe.next();
+    }
+    while matches!(probe.peek(), Some(' ' | '\t')) {
+        probe.next();
+    }
+    let quote = match probe.peek() {
+        Some(&q @ ('\'' | '"')) => {
+            probe.next();
+            Some(q)
+        }
+        _ => None,
+    };
+    let mut delim = String::new();
+    while let Some(&c) = probe.peek() {
+        if quote == Some(c) {
+            probe.next();
+            break;
+        }
+        if quote.is_none() && (c.is_whitespace() || is_sep_char(c)) {
+            break;
+        }
+        delim.push(c);
+        probe.next();
+    }
+    if delim.is_empty() {
+        return false;
+    }
+    for c in probe.by_ref() {
+        if c == '\n' {
+            break;
+        }
+    }
+    let mut line = String::new();
+    for c in probe.by_ref() {
+        if c == '\n' {
+            if line.trim_end_matches('\r').trim_start_matches('\t') == delim {
+                *chars = probe;
+                return true;
+            }
+            line.clear();
+        } else {
+            line.push(c);
+        }
+    }
+    if line.trim_end_matches('\r').trim_start_matches('\t') == delim {
+        *chars = probe;
+        return true;
+    }
+    false
+}
+
+/// True when `cmd` uses PowerShell-specific syntax (`<# ... #>` block comments,
+/// `@'...'@`/`@"..."@` here-strings, backtick-escaped `"..."` quotes `` `" ``,
+/// or command-position `do { ... } until (...)` incl. Allman newlines) that
+/// must not be fed to the POSIX bash tokeniser. Respects Bash `\"` escapes and
+/// heredocs so Bash commands containing `<#` or `@'` stay on the POSIX path.
+pub(crate) fn is_powershell_syntax(cmd: &str) -> bool {
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                while let Some(q) = chars.next() {
+                    if q == '\'' && chars.peek() == Some(&'\'') {
+                        chars.next();
+                    } else if q == '\'' {
+                        break;
+                    }
+                }
+            }
+            '"' => {
+                while let Some(q) = chars.next() {
+                    if q == '"' {
+                        break;
+                    }
+                    if q == '\\' {
+                        chars.next();
+                    } else if q == '`' {
+                        if chars.peek() == Some(&'"') {
+                            return true;
+                        }
+                        chars.next();
+                    }
+                }
+            }
+            '#' => {
+                while chars.peek().is_some_and(|&n| n != '\n') {
+                    chars.next();
+                }
+            }
+            '<' if chars.peek() == Some(&'<') => {
+                chars.next();
+                if chars.peek() != Some(&'<') {
+                    skip_bash_heredoc(&mut chars);
+                }
+            }
+            '<' if chars.peek() == Some(&'#') => {
+                chars.next();
+                while let Some(b) = chars.next() {
+                    if b == '#' && chars.peek() == Some(&'>') {
+                        return true;
+                    }
+                }
+            }
+            '@' if matches!(chars.peek(), Some('\'' | '"')) => {
+                let mut probe = chars.clone();
+                let _q = probe.next();
+                loop {
+                    match probe.next() {
+                        Some(' ' | '\t' | '\r') => continue,
+                        Some('\n') => return true,
+                        _ => break,
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let t = tokens(cmd);
+    let pos = command_words(&t);
+    let next_non_nl = |idx: usize| -> Option<&str> {
+        t[idx + 1..].iter().map(String::as_str).find(|&w| w != "\n")
+    };
+    let has_do_brace = pos
+        .iter()
+        .copied()
+        .any(|i| t[i].eq_ignore_ascii_case("do") && next_non_nl(i) == Some("{"));
+    let has_until_paren = pos
+        .iter()
+        .copied()
+        .any(|i| t[i].eq_ignore_ascii_case("until") && next_non_nl(i) == Some("("));
+    has_do_brace && has_until_paren
+}
 
 fn expand_ps_env(word: &str, env: Option<Env>) -> Option<String> {
     if !word.contains('$') {

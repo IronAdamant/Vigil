@@ -82,8 +82,20 @@ impl Store {
 
     pub fn read(&self, dir: &str, name: &str) -> Option<Value> {
         let p = self.path(dir, name).ok()?;
-        let text = fs::read_to_string(p).ok()?;
-        json::parse(&text).ok()
+        let mut text = None;
+        for _ in 0..5 {
+            match fs::read_to_string(&p) {
+                Ok(s) => {
+                    text = Some(s);
+                    break;
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        json::parse(&text?).ok()
     }
 
     pub fn write(&self, dir: &str, name: &str, v: &Value) -> io::Result<()> {
@@ -137,15 +149,100 @@ impl Store {
     pub fn file(&self, rel: &str) -> PathBuf {
         self.root.join(rel)
     }
+
+    /// Run `f` while holding an exclusive per-record lock file so concurrent
+    /// read-modify-write calls do not lose updates. Reclaims locks older than
+    /// 10 seconds so a crashed caller never deadlocks.
+    pub fn with_lock<T>(&self, dir: &str, name: &str, f: impl FnOnce() -> T) -> T {
+        let Ok(base) = self.path(dir, name) else {
+            return f();
+        };
+        if let Some(parent) = base.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let lock_path = base.with_extension("lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut held = false;
+        while std::time::Instant::now() < deadline {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(file) => {
+                    drop(file);
+                    held = true;
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if fs::metadata(&lock_path)
+                        .and_then(|m| m.modified())
+                        .and_then(|t| t.elapsed().map_err(io::Error::other))
+                        .is_ok_and(|age| age > std::time::Duration::from_secs(10))
+                    {
+                        let _ = fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    // Windows returns ERROR_ACCESS_DENIED (5) while a just-unlinked
+                    // lock file is still delete-pending in NTFS.
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        struct Guard(Option<PathBuf>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if let Some(p) = &self.0 {
+                    for _ in 0..5 {
+                        match fs::remove_file(p) {
+                            Ok(()) => break,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        }
+        let _guard = Guard(held.then_some(lock_path));
+        f()
+    }
 }
 
 pub fn write_atomic(p: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = p.parent() {
         fs::create_dir_all(dir)?;
     }
-    let tmp = p.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, p)
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = p.with_extension(format!("tmp{}-{n}", std::process::id()));
+    if let Err(e) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let mut last_err = None;
+    for attempt in 0..10u64 {
+        match fs::rename(&tmp, p) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let transient = matches!(e.raw_os_error(), Some(5 | 32));
+                last_err = Some(e);
+                if !transient {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5 * (attempt + 1)));
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err.unwrap_or_else(|| io::Error::other("atomic rename failed")))
 }
 
 // Small readers for records.

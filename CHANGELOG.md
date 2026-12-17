@@ -38,20 +38,29 @@ From a field report and code review:
   `paths.rs`.
 - **PowerShell wait and timer fixes**: handled unambiguous `Start-Sleep`
   prefixes (`-Milli`, `-Mi`, `-Sec`), required a sleep or file-wait condition
-  for `do { ... } until` loops (so retry loops like `do { cargo test } until`
-  are not misread as waits), skipped `<# ... #>` block comments and
-  `@'...'@`/`@"..."@` here-strings, and recognised `Receive-Job -Wait` and
-  `[Threading.Thread]::Sleep(...)`.
+  for `do { ... } until` loops (including Allman multiline layouts) so retry
+  loops like `do { cargo test } until` are not misread as waits, skipped
+  `<# ... #>` block comments, `@'...'@`/`@"..."@` here-strings (including
+  `$x=@'...'@`), and backtick-escaped quotes while keeping `Bash` tools and
+  Bash `\"` strings / heredocs on the POSIX parser, and recognised
+  `Receive-Job -Wait` and `[Threading.Thread]::Sleep(...)`.
 - **Linux identity and specification**: keyed Linux process identity on
   `/proc/sys/kernel/random/boot_id` and monotonic `/proc/<pid>/stat` field 22
   (`starttime`) so wall-clock steps (`btime` shifts) no longer mark live
   sessions ended; updated `SPEC.md` section 14 to match the Linux backend.
 - **Antigravity (AGY) host fixes**: extracted background task ids and log paths
   from AGY tool responses and `IsDaemon: true` calls so background commands are
-  registered, resolving log-less daemon tasks by live start time, command line,
-  and working directory; stopped treating PowerShell's prefix call operator `&`
-  as a POSIX detach; replaced Claude Code-specific `run_in_background` wording
-  in nudges and check-in reminders with host-neutral phrasing.
+  registered, resolving log-less daemon tasks by live unclaimed process start
+  time (including `PreToolUse` start timestamps and a 15 s lookback for
+  `WaitMsBeforeAsync`), command line (supporting Windows quotes, backslashes,
+  relative paths, and `&`), and working directory; stopped treating
+  PowerShell's prefix call operator `&` as a POSIX detach; replaced Claude
+  Code-specific `run_in_background` wording in nudges and check-in reminders
+  with host-neutral phrasing.
+- **Storage safety**: added Windows transient rename retry (`os error 5`/`32`)
+  with temp-file cleanup in `write_atomic` and per-record file locking around
+  decision read-modify-write updates (`expect`, `keep`, `snooze`, `release`,
+  `kill`).
 
 ## 0.3.0 (2026-12-13)
 

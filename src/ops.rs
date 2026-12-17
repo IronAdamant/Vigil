@@ -529,16 +529,18 @@ pub fn expect(st: &Store, id: &str, dur: &str, by: &str) -> Result<Answer, Strin
             (total, add_secs(base, total, dur)?)
         }
     };
-    let mut d = Decision::load(st, &g.id);
-    d.expect_secs = secs;
-    d.snooze_until = 0;
     let clock = kill::utc(deadline);
-    decided(
-        st,
-        &mut d,
-        now,
-        format!("expect {} (deadline {clock}) by {by}", fmt_duration(secs)),
-    )?;
+    st.with_lock("decisions", &g.id, || {
+        let mut d = Decision::load(st, &g.id);
+        d.expect_secs = secs;
+        d.snooze_until = 0;
+        decided(
+            st,
+            &mut d,
+            now,
+            format!("expect {} (deadline {clock}) by {by}", fmt_duration(secs)),
+        )
+    })?;
     let text = if running >= secs {
         format!(
             "vigil: {} expected to take {} in all (running {} so far; deadline {}, already reached; use +<duration> for time from now); asked again if it is idle past that.",
@@ -573,17 +575,20 @@ pub fn expect(st: &Store, id: &str, dur: &str, by: &str) -> Result<Answer, Strin
 pub fn keep(st: &Store, id: &str, until: Option<&str>, by: &str) -> Result<Answer, String> {
     let g = load(st, id)?;
     let now = store::now();
-    let mut d = Decision::load(st, &g.id);
-    d.keep = true;
-    d.keep_until = match until {
+    let keep_until = match until {
         Some(u) => add_secs(now, duration(u)?, u)?,
         None => 0,
     };
     let span = match until {
-        Some(_) => format!("for {}", fmt_duration(d.keep_until - now)),
+        Some(_) => format!("for {}", fmt_duration(keep_until - now)),
         None => "until released".into(),
     };
-    decided(st, &mut d, now, format!("keep {span} by {by}"))?;
+    st.with_lock("decisions", &g.id, || {
+        let mut d = Decision::load(st, &g.id);
+        d.keep = true;
+        d.keep_until = keep_until;
+        decided(st, &mut d, now, format!("keep {span} by {by}"))
+    })?;
     Ok(done(
         &g.id,
         format!(
@@ -598,14 +603,17 @@ pub fn snooze(st: &Store, id: &str, dur: &str, by: &str) -> Result<Answer, Strin
     let g = load(st, id)?;
     let secs = duration(dur)?;
     let now = store::now();
-    let mut d = Decision::load(st, &g.id);
-    d.snooze_until = add_secs(now, secs, dur)?;
-    decided(
-        st,
-        &mut d,
-        now,
-        format!("snooze {} by {by}", fmt_duration(secs)),
-    )?;
+    let snooze_until = add_secs(now, secs, dur)?;
+    st.with_lock("decisions", &g.id, || {
+        let mut d = Decision::load(st, &g.id);
+        d.snooze_until = snooze_until;
+        decided(
+            st,
+            &mut d,
+            now,
+            format!("snooze {} by {by}", fmt_duration(secs)),
+        )
+    })?;
     Ok(done(
         &g.id,
         format!(
@@ -620,11 +628,13 @@ pub fn snooze(st: &Store, id: &str, dur: &str, by: &str) -> Result<Answer, Strin
 pub fn release(st: &Store, id: &str, by: &str) -> Result<Answer, String> {
     let g = load(st, id)?;
     let now = store::now();
-    let mut d = Decision::load(st, &g.id);
-    d.keep = false;
-    d.keep_until = 0;
-    d.snooze_until = 0;
-    decided(st, &mut d, now, format!("release by {by}"))?;
+    st.with_lock("decisions", &g.id, || {
+        let mut d = Decision::load(st, &g.id);
+        d.keep = false;
+        d.keep_until = 0;
+        d.snooze_until = 0;
+        decided(st, &mut d, now, format!("release by {by}"))
+    })?;
     Ok(done(
         &g.id,
         format!("vigil: {} released; it is watched as usual again.", g.id),

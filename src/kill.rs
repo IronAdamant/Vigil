@@ -74,7 +74,7 @@ pub fn kill(st: &Store, req: &Request) -> Result<Report, String> {
         );
     }
     let now = store::now();
-    let mut dec = Decision::load(st, &g.id);
+    let dec = Decision::load(st, &g.id);
     if dec.kept(now) && req.by.starts_with("rule") {
         return refuse(req.id, "it is kept".into());
     }
@@ -240,9 +240,12 @@ pub fn kill(st: &Store, req: &Request) -> Result<Report, String> {
         a.gone_at = store::now();
         let _ = a.save(st);
     }
-    dec.log
-        .push(format!("{} kill by {}: {}", now, req.by, req.reason));
-    let _ = dec.save(st);
+    st.with_lock("decisions", &g.id, || {
+        let mut d = Decision::load(st, &g.id);
+        d.log
+            .push(format!("{} kill by {}: {}", now, req.by, req.reason));
+        let _ = d.save(st);
+    });
     let text = if left.is_empty() {
         format!(
             "vigil: killed {} \"{}\" (process group {}, pids {:?}) {}: {}. Announced in its output.{}",

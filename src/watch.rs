@@ -156,13 +156,51 @@ pub fn prune(st: &Store, now: u64) {
         let a = Activity::load(st, &g.id);
         let sess_ended = Session::load(st, &g.session).map(|s| s.ended).unwrap_or(0);
         let gone_at = if g.kind == "monitor" {
-            g.finished_at.max(g.expires).max(sess_ended)
+            // A Monitor ends at the earliest of its finish, past expiry,
+            // owning sub-agent stop, or session end (never pushed forward by a
+            // future `expires` deadline after its session already ended).
+            let mut ends = Vec::new();
+            if g.finished_at > 0 {
+                ends.push(g.finished_at);
+            }
+            if g.expires > 0 && g.expires <= now {
+                ends.push(g.expires);
+            }
+            if sess_ended > 0 {
+                ends.push(sess_ended);
+            }
+            if !g.session.is_empty() && !g.agent.is_empty() && g.agent != "main" {
+                let agent_end = Waiter::load(st, &g.session, &g.agent).ended_at;
+                if agent_end > 0 {
+                    ends.push(agent_end);
+                }
+            }
+            ends.into_iter().min().unwrap_or(0)
         } else if a.gone_at > 0 {
             a.gone_at
-        } else if g.pgid == 0 && sess_ended > 0 {
-            // Unsampled group from an ended session: use session end time so
-            // old unsampled records do not pin the session forever.
-            sess_ended
+        } else if old(sess_ended) {
+            // Unsampled or un-refreshed group of an old ended session: if no
+            // recorded member (or leader) is still alive, date its end from the
+            // session end / last sample so scoped reads still prune it cleanly.
+            let still_alive = if g.pgid <= 1 {
+                false
+            } else if !g.members.is_empty() {
+                g.members.iter().any(|m| {
+                    let start = if m.start_id != 0 {
+                        m.start_id
+                    } else {
+                        m.start_us
+                    };
+                    detect::same_process(m.pid, start)
+                })
+            } else {
+                sys::info(g.pgid).is_some()
+            };
+            if still_alive {
+                0
+            } else {
+                a.sampled_at.max(sess_ended)
+            }
         } else {
             0
         };

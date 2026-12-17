@@ -79,30 +79,52 @@ fn output_candidates<'a>(snap: &'a Snapshot, path: &str) -> Vec<&'a sys::ProcInf
 }
 
 /// Resolve a task registered without an output path (such as an AGY
-/// `IsDaemon: true` command) by matching live processes started at or after
-/// registration whose argv matches `g.command`, preferring processes running
-/// inside `g.project`.
-fn resolve_by_command(g: &mut Group, snap: &Snapshot) -> bool {
+/// `IsDaemon: true` command) by matching live unclaimed processes started
+/// around or after registration whose argv matches `g.command`, preferring
+/// processes running inside `g.project`.
+fn resolve_by_command(
+    g: &mut Group,
+    snap: &Snapshot,
+    claimed: &std::collections::HashSet<i32>,
+) -> bool {
     if g.command.trim().is_empty() || g.registered == 0 {
         return false;
     }
-    let min_start_us = g.registered.saturating_sub(2).saturating_mul(1_000_000);
-    let want_tokens: Vec<String> = crate::shell::tokens(&g.command)
+    // Widen lookback to 15s to cover host `WaitMsBeforeAsync` (up to 10s) when
+    // PostToolUse arrives without a prior PreToolUse timestamp.
+    let min_start_us = g.registered.saturating_sub(15).saturating_mul(1_000_000);
+    // Use PowerShell tokenisation so Windows backslashes (`.\stall.exe`),
+    // quoted paths with spaces, and `& "C:\...\app.exe"` stay intact.
+    let mut want_tokens: Vec<String> = crate::shell_ps::tokens(&g.command)
         .into_iter()
-        .filter(|t| !t.is_empty())
+        .filter(|t| !t.is_empty() && !matches!(t.as_str(), "\n" | ";" | "|"))
         .collect();
+    while want_tokens
+        .first()
+        .is_some_and(|w| matches!(w.as_str(), "&" | "."))
+    {
+        want_tokens.remove(0);
+    }
     if want_tokens.is_empty() {
         return false;
     }
     let want_cmd = g.command.trim().to_ascii_lowercase();
     let want_prog = crate::paths::file_name(&want_tokens[0]).to_ascii_lowercase();
     let want_prog_stem = want_prog.strip_suffix(".exe").unwrap_or(&want_prog);
+    let want_args: Vec<String> = want_tokens
+        .iter()
+        .skip(1)
+        .take_while(|t| !matches!(t.as_str(), ";" | "|" | "&&" | "||" | ">" | ">>" | "<"))
+        .take(4)
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
     let me = std::process::id() as i32;
 
     let mut best: Option<(&sys::ProcInfo, bool)> = None;
     for p in snap.mine() {
         if p.pid == me
             || p.start_us < min_start_us
+            || claimed.contains(&p.pgid)
             || p.comm.eq_ignore_ascii_case("vigil")
             || p.comm.eq_ignore_ascii_case("vigil-mcp")
             || procs::is_claude(p)
@@ -118,12 +140,14 @@ fn resolve_by_command(g: &mut Group, snap: &Snapshot) -> bool {
         let joined = av.join(" ").to_ascii_lowercase();
         let prog = crate::paths::file_name(&av[0]).to_ascii_lowercase();
         let prog_stem = prog.strip_suffix(".exe").unwrap_or(&prog);
-        let cmd_match = joined.contains(&want_cmd)
-            || (prog_stem == want_prog_stem
-                && want_tokens.iter().skip(1).take(3).all(|arg| {
-                    let al = arg.to_ascii_lowercase();
-                    av.iter().skip(1).any(|a| a.to_ascii_lowercase() == al)
-                }));
+        let args_match = want_args.iter().all(|al| {
+            let af = crate::paths::file_name(al);
+            av.iter().skip(1).any(|a| {
+                let low = a.to_ascii_lowercase();
+                low == *al || (!af.is_empty() && crate::paths::file_name(&low) == af)
+            })
+        });
+        let cmd_match = joined.contains(&want_cmd) || (prog_stem == want_prog_stem && args_match);
         if !cmd_match {
             continue;
         }
@@ -146,6 +170,7 @@ fn resolve_by_command(g: &mut Group, snap: &Snapshot) -> bool {
                 if up.pid > 1
                     && up.pid != me
                     && up.uid == p.uid
+                    && !claimed.contains(&up.pgid)
                     && up.start_us >= min_start_us
                     && up.start_us <= p.start_us
                     && !procs::is_claude(up)
@@ -175,12 +200,18 @@ fn resolve_by_command(g: &mut Group, snap: &Snapshot) -> bool {
 
 /// Find the group's process group: the recorded one, or (for a task) the
 /// group of whoever writes its output file (or, when no output path was
-/// supplied, a matching live command started with the task). When that
-/// process's parent writes the same file, the parent is the task's and the
-/// child is one that left its group: pids come in no order on Windows, and a
-/// task was at times taken to be the console-less child that shared its output
-/// (8 Dec).
+/// supplied, a matching live command started with the task).
 pub fn resolve(g: &mut Group, snap: &Snapshot) -> bool {
+    resolve_with_claimed(g, snap, &std::collections::HashSet::new())
+}
+
+/// Like [`resolve`], excluding process groups already claimed by other live
+/// watched groups so concurrent identical daemons map to distinct pids.
+pub fn resolve_with_claimed(
+    g: &mut Group,
+    snap: &Snapshot,
+    claimed: &std::collections::HashSet<i32>,
+) -> bool {
     if g.pgid > 0 && !snap.group(g.pgid).is_empty() {
         return true;
     }
@@ -188,7 +219,7 @@ pub fn resolve(g: &mut Group, snap: &Snapshot) -> bool {
         return false;
     }
     if g.output.is_empty() {
-        return resolve_by_command(g, snap);
+        return resolve_by_command(g, snap, claimed);
     }
     for p in output_candidates(snap, &g.output) {
         if writes_output(p.pid, &g.output) {

@@ -822,7 +822,7 @@ pub fn foreground_in_flight(st: &Store, sid: &str, started: u64, now: u64) -> bo
                 })
         })
     };
-    fresh("calls", false) || fresh("pending", true)
+    fresh("calls", true) || fresh("pending", true)
 }
 
 fn pending_name(sid: &str, tool_use_id: &str) -> String {
@@ -841,13 +841,16 @@ fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now
         .get("run_in_background")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if !background && !detaches(&tool, &cmd) && store::safe_name(&pending_name(sid, &tid)) {
-        // When the call began, for the sweep after it returns. Kept apart
-        // from the pending records, whose times bound each other's windows.
+    if !detaches(&tool, &cmd) && store::safe_name(&pending_name(sid, &tid)) {
+        // When the call began, for the sweep after it returns and for
+        // command-based resolution of background daemons after WaitMsBeforeAsync.
         let _ = st.write(
             "calls",
             &pending_name(sid, &tid),
-            &Value::obj(vec![("at", Value::uint(now))]),
+            &Value::obj(vec![
+                ("at", Value::uint(now)),
+                ("background", Value::Bool(background)),
+            ]),
         );
     }
     if detaches(&tool, &cmd) && store::safe_name(&pending_name(sid, &tid)) {
@@ -869,7 +872,7 @@ fn pre_tool(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now
             ]),
         );
     }
-    if !background && shell_tool(&tool) && shell::is_wait_at(&cmd, &s(v, "cwd")) {
+    if !background && shell_tool(&tool) && shell::is_wait_for(&tool, &cmd, &s(v, "cwd")) {
         let mut w = Waiter::load(st, sid, agent);
         w.agent_type = agent_type.to_string();
         w.in_wait_id = tid;
@@ -897,11 +900,10 @@ fn post_tool(
     let mut registered = false;
     let mut poll_note = None;
     if shell_tool(&tool) {
-        // When a plain foreground call began (the pre-tool hook's record).
-        let call_began = st
-            .read("calls", &pending_name(sid, &tid))
-            .map(|c| u(&c, "at"))
-            .unwrap_or(0);
+        // When a plain call began (the pre-tool hook's record).
+        let call_rec = st.read("calls", &pending_name(sid, &tid));
+        let call_began = call_rec.as_ref().map(|c| u(c, "at")).unwrap_or(0);
+        let call_was_bg = call_rec.as_ref().is_some_and(|c| store::b(c, "background"));
         let mut w = Waiter::load(st, sid, agent);
         if !w.in_wait_id.is_empty() && w.in_wait_id == tid {
             w.in_wait_id.clear();
@@ -930,9 +932,10 @@ fn post_tool(
                 purpose: s(&input, "description"),
                 command: cmd.clone(),
                 output: s(&resp, "backgroundOutputPath"),
-                registered: now,
+                registered: if call_began > 0 { call_began } else { now },
                 ..Group::default()
             };
+            st.remove("calls", &pending_name(sid, &tid));
             if Group::load(st, &task).is_none() {
                 let _ = g.save(st);
                 registered = true;
@@ -1002,8 +1005,9 @@ fn post_tool(
             || store::b(&input, "run_in_background"))
             && shell::is_timer(&cmd);
         let short_wait = call_began > 0
+            && !call_was_bg
             && now.saturating_sub(call_began) < crate::poll::short()
-            && shell::is_poll(&cmd, cwd);
+            && shell::is_poll_for(&tool, &cmd, cwd);
         if timer_in_background || short_wait {
             poll_note = crate::poll::count(st, sid, agent, agent_type, &cmd, now);
         }
@@ -1422,13 +1426,21 @@ fn subagent_hold(st: &Store, v: &Value, sid: &str, agent: &str, now: u64) -> Opt
     }
     let snap = Snapshot::take().ok()?;
     let all = Group::all(st);
+    let mut claimed: std::collections::HashSet<i32> = all
+        .iter()
+        .filter(|g| g.pgid > 0 && crate::model::Activity::load(st, &g.id).gone_at == 0)
+        .map(|g| g.pgid)
+        .collect();
     let mut left: Vec<String> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
     for mut g in mine {
         if crate::model::Activity::load(st, &g.id).gone_at > 0 && !listed_running(&g.id) {
             continue;
         }
-        if g.pgid == 0 && activity::resolve(&mut g, &snap) {
+        if g.pgid == 0 && activity::resolve_with_claimed(&mut g, &snap, &claimed) {
+            if g.pgid > 0 {
+                claimed.insert(g.pgid);
+            }
             let _ = g.save(st);
         }
         let alive = !activity::live_members(&g, &snap).is_empty();
@@ -1534,14 +1546,22 @@ fn hook_checkin(
     } else {
         Some(Snapshot::take().ok()?)
     };
+    let mut claimed: std::collections::HashSet<i32> = groups
+        .iter()
+        .filter(|g| g.pgid > 0 && crate::model::Activity::load(st, &g.id).gone_at == 0)
+        .map(|g| g.pgid)
+        .collect();
     for mut g in groups {
         let Some(snap) = &snap else { break };
         if crate::model::Activity::load(st, &g.id).gone_at > 0 {
             continue;
         }
-        if (g.pgid == 0 && activity::resolve(&mut g, snap))
+        if (g.pgid == 0 && activity::resolve_with_claimed(&mut g, snap, &claimed))
             || (g.pgid != 0 && activity::resolve_again(&mut g, snap))
         {
+            if g.pgid > 0 {
+                claimed.insert(g.pgid);
+            }
             let _ = g.save(st);
         }
         activity::sample(st, &g, snap, now);

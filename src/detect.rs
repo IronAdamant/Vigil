@@ -890,7 +890,14 @@ pub fn sample_scoped(st: &Store, session: Option<&str>, now: u64) -> std::io::Re
         .and_then(|s| Session::load(st, s))
         .map(|s| s.project)
         .filter(|p| !p.is_empty());
-    for mut g in Group::all(st) {
+    let mut all = Group::all(st);
+    all.sort_by_key(|g| g.registered);
+    let mut claimed: std::collections::HashSet<i32> = all
+        .iter()
+        .filter(|g| g.pgid > 0 && Activity::load(st, &g.id).gone_at == 0)
+        .map(|g| g.pgid)
+        .collect();
+    for mut g in all {
         if g.kind == "monitor" {
             continue;
         }
@@ -906,13 +913,19 @@ pub fn sample_scoped(st: &Store, session: Option<&str>, now: u64) -> std::io::Re
             }
         }
         if g.pgid == 0 {
-            if activity::resolve(&mut g, &snap) {
+            if activity::resolve_with_claimed(&mut g, &snap, &claimed) {
+                if g.pgid > 0 {
+                    claimed.insert(g.pgid);
+                }
                 let _ = g.save(st);
             } else {
                 unresolved(st, &g, now);
                 continue;
             }
         } else if activity::resolve_again(&mut g, &snap) {
+            if g.pgid > 0 {
+                claimed.insert(g.pgid);
+            }
             let _ = g.save(st);
         }
         activity::sample(st, &g, &snap, now);
