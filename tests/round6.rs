@@ -1621,3 +1621,48 @@ fn p3_prune_calls_subcommand_help_and_host_neutral_tools() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn combo1_owner_has_no_leading_space_when_agent_type_empty() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-combo1-owner-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("project");
+    let state = root.join("state");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let cwd_j = vigil::json::Value::str(dir.display().to_string()).to_json();
+
+    let post_no_type = format!(
+        r#"{{"session_id":"sess-own","agent_id":"agent-vigil-1","cwd":{cwd_j},"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"tu-o1","tool_input":{{"command":"sleep 5","description":"no type","run_in_background":true}},"tool_response":{{"backgroundTaskId":"t-o1"}}}}"#
+    );
+    run_vigil(&state, &dir, &["hook", "post-tool"], Some(&post_no_type));
+
+    let post_with_type = format!(
+        r#"{{"session_id":"sess-own","agent_id":"agent-vigil-2","agent_type":"reviewer","cwd":{cwd_j},"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"tu-o2","tool_input":{{"command":"sleep 5","description":"with type","run_in_background":true}},"tool_response":{{"backgroundTaskId":"t-o2"}}}}"#
+    );
+    run_vigil(&state, &dir, &["hook", "post-tool"], Some(&post_with_type));
+
+    let (_, list_out, _) = run_vigil(
+        &state,
+        &dir,
+        &["list", "--session", "sess-own", "--all", "--json"],
+        None,
+    );
+    let v = vigil::json::parse(&list_out).unwrap();
+    let rows = v.get("groups").and_then(|g| g.as_array()).unwrap();
+    let owner_of = |id: &str| {
+        rows.iter()
+            .find(|r| r.get("id").and_then(|x| x.as_str()) == Some(id))
+            .and_then(|r| r.get("owner").and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .to_string()
+    };
+    assert_eq!(owner_of("t-o1"), "agent-vigil-1", "list:\n{list_out}");
+    assert_eq!(
+        owner_of("t-o2"),
+        "reviewer agent-vigil-2",
+        "list:\n{list_out}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

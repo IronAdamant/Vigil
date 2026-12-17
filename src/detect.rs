@@ -236,13 +236,7 @@ pub fn waiters_of(st: &Store, g: &Group) -> Vec<String> {
         return Vec::new();
     }
     let ws = Waiter::of_session(st, &g.session);
-    let name = |w: &Waiter| {
-        if w.agent == "main" {
-            "main".to_string()
-        } else {
-            format!("{} {}", w.agent_type, w.agent)
-        }
-    };
+    let name = |w: &Waiter| crate::model::agent_label(&w.agent_type, &w.agent);
     let mut out: Vec<String> = ws
         .iter()
         .filter(|w| w.stopped_at > 0 && w.waiting_on.iter().any(|t| *t == g.id))
@@ -251,9 +245,10 @@ pub fn waiters_of(st: &Store, g: &Group) -> Vec<String> {
     // The main agent waiting on the sub-agent that owns this group waits on
     // it too (investigation i2: main -> sub-agent -> dead watcher).
     if g.agent != "main" && !g.agent.is_empty() {
+        let via = crate::model::agent_label(&g.agent_type, &g.agent);
         for w in &ws {
             if w.stopped_at > 0 && w.waiting_on.iter().any(|t| *t == g.agent) {
-                let n = format!("{} (through {} {})", name(w), g.agent_type, g.agent);
+                let n = format!("{} (through {via})", name(w));
                 if !out.contains(&n) {
                     out.push(n);
                 }
@@ -626,11 +621,7 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
                 if let Some(why) = cannot_arrive_for(st, &g, snap, now) {
                     let key = format!("cannot@{}", g.id);
                     if scope.include_told || !told(st, &key) {
-                        let owner = if g.agent == "main" {
-                            "main".to_string()
-                        } else {
-                            format!("{} {}", g.agent_type, g.agent)
-                        };
+                        let owner = crate::model::agent_label(&g.agent_type, &g.agent);
                         out.push(Finding {
                             kind: Kind::CannotArrive,
                             activity: a,

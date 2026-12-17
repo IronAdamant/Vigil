@@ -350,6 +350,23 @@ impl Activity {
     }
 }
 
+/// Format an agent's display label without stray spaces when `agent_type` is empty.
+pub fn agent_label(agent_type: &str, agent: &str) -> String {
+    let a = agent.trim();
+    if a.is_empty() {
+        return "unknown".into();
+    }
+    if a == "main" {
+        return "main".into();
+    }
+    let ty = agent_type.trim();
+    if ty.is_empty() {
+        a.to_string()
+    } else {
+        format!("{ty} {a}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

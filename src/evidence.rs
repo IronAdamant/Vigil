@@ -217,9 +217,8 @@ pub fn block(f: &Finding, now: u64) -> String {
     if f.kind == crate::detect::Kind::Polling {
         // An agent, not a process group: nothing to keep, expect or kill.
         s.push_str(&format!(
-            "vigil: {} {} ({}, sub-agent, session {})\n",
-            g.agent_type,
-            g.agent,
+            "vigil: {} ({}, sub-agent, session {})\n",
+            crate::model::agent_label(&g.agent_type, &g.agent),
             f.kind.name(),
             short(&g.session)
         ));
@@ -231,13 +230,7 @@ pub fn block(f: &Finding, now: u64) -> String {
         s.push_str("  decide:    nothing to do in Vigil, it has been told how to wait. If it keeps polling, stop it; and give the next agent's brief the words \"start one wait in the background and end your turn\"\n");
         return s;
     }
-    let owner = if g.agent.is_empty() {
-        "unknown".to_string()
-    } else if g.agent == "main" {
-        "main".to_string()
-    } else {
-        format!("{} {}", g.agent_type, g.agent)
-    };
+    let owner = crate::model::agent_label(&g.agent_type, &g.agent);
     s.push_str(&format!(
         "vigil: {} \"{}\" ({}, {}, owner {}, session {})\n",
         g.id,

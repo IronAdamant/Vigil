@@ -35,11 +35,7 @@ fn sample(st: &Store, session: Option<&str>, now: u64) -> Result<Snapshot, Strin
 }
 
 fn owner(g: &Group) -> String {
-    match g.agent.as_str() {
-        "" => "unknown".into(),
-        "main" => "main".into(),
-        a => format!("{} {a}", g.agent_type),
-    }
+    crate::model::agent_label(&g.agent_type, &g.agent)
 }
 
 /// The state shown by `vigil list`.
