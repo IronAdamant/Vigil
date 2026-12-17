@@ -147,6 +147,29 @@ pub fn main(args: Vec<String>) -> i32 {
 }
 
 fn run(cmd: &str, rest: &[String]) -> Result<i32, String> {
+    if matches!(
+        cmd,
+        "list"
+            | "stale"
+            | "show"
+            | "watch"
+            | "expect"
+            | "keep"
+            | "snooze"
+            | "release"
+            | "kill"
+            | "scan"
+            | "hook"
+            | "ready"
+            | "mcp"
+    ) && rest
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--help" || a == "-h")
+    {
+        print!("{HELP}");
+        return Ok(OK);
+    }
     let st = Store::open();
     match cmd {
         "list" => {

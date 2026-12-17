@@ -237,7 +237,7 @@ pub fn prune(st: &Store, now: u64) {
             st.remove("polls", &name);
         }
     }
-    for dir in ["told", "throttle", "pending", "agy-queue"] {
+    for dir in ["told", "throttle", "pending", "agy-queue", "calls"] {
         for name in st.list(dir) {
             let at = st.read(dir, &name).map(|v| store::u(&v, "at")).unwrap_or(0);
             if old(at) || at == 0 {

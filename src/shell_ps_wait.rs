@@ -4,9 +4,9 @@
 use crate::shell::{Env, FileWait};
 use crate::shell_ps::{command_words, is_path_flag, is_sep_char, is_sep_tok, is_wait_flat, tokens};
 
-/// Skip a POSIX heredoc (`<<'EOF' ... \nEOF` or `<<-EOF ... \nEOF`) in
-/// `chars` if `chars` sits right after `<<`. Returns whether a heredoc was
-/// consumed so `<#` or `@'` inside a Bash heredoc body are never misread.
+/// Skip a POSIX heredoc (`<<'EOF'`, `<<\EOF`, `<<-EOF`, etc.) in `chars`
+/// if `chars` sits right after `<<`. Returns whether a heredoc was consumed
+/// so `<#` or `@'` inside a Bash heredoc body are never misread.
 fn skip_bash_heredoc(chars: &mut std::iter::Peekable<std::str::Chars>) -> bool {
     let mut probe = chars.clone();
     if probe.peek() == Some(&'-') {
@@ -15,24 +15,27 @@ fn skip_bash_heredoc(chars: &mut std::iter::Peekable<std::str::Chars>) -> bool {
     while matches!(probe.peek(), Some(' ' | '\t')) {
         probe.next();
     }
-    let quote = match probe.peek() {
-        Some(&q @ ('\'' | '"')) => {
-            probe.next();
-            Some(q)
-        }
-        _ => None,
-    };
+    let mut quote: Option<char> = None;
     let mut delim = String::new();
     while let Some(&c) = probe.peek() {
-        if quote == Some(c) {
-            probe.next();
-            break;
-        }
         if quote.is_none() && (c.is_whitespace() || is_sep_char(c)) {
             break;
         }
-        delim.push(c);
-        probe.next();
+        if quote == Some(c) {
+            probe.next();
+            quote = None;
+        } else if quote.is_none() && (c == '\'' || c == '"') {
+            probe.next();
+            quote = Some(c);
+        } else if quote.is_none() && c == '\\' {
+            probe.next();
+            if let Some(esc) = probe.next() {
+                delim.push(esc);
+            }
+        } else {
+            delim.push(c);
+            probe.next();
+        }
     }
     if delim.is_empty() {
         return false;
@@ -61,37 +64,79 @@ fn skip_bash_heredoc(chars: &mut std::iter::Peekable<std::str::Chars>) -> bool {
     false
 }
 
-/// True when `cmd` uses PowerShell-specific syntax (`<# ... #>` block comments,
-/// `@'...'@`/`@"..."@` here-strings, backtick-escaped `"..."` quotes `` `" ``,
-/// or command-position `do { ... } until (...)` incl. Allman newlines) that
-/// must not be fed to the POSIX bash tokeniser. Respects Bash `\"` escapes and
-/// heredocs so Bash commands containing `<#` or `@'` stay on the POSIX path.
-pub(crate) fn is_powershell_syntax(cmd: &str) -> bool {
+/// Scan `cmd` for PowerShell-specific syntax outside quotes (`<# ... #>` block
+/// comments, `@'...'@`/`@"..."@` here-strings, or unnested backtick-escaped
+/// double quotes `` `" ``). Returns `(found_ps_syntax, quotes_balanced)`.
+fn scan_ps_syntax(cmd: &str, backslash_escapes: bool) -> (bool, bool) {
+    let mut found = false;
+    let mut balanced = true;
     let mut chars = cmd.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\'' => {
+                let mut closed = false;
                 while let Some(q) = chars.next() {
                     if q == '\'' && chars.peek() == Some(&'\'') {
                         chars.next();
                     } else if q == '\'' {
+                        closed = true;
                         break;
                     }
                 }
+                if !closed {
+                    balanced = false;
+                }
             }
             '"' => {
+                let mut closed = false;
+                let mut in_backtick = false;
                 while let Some(q) = chars.next() {
                     if q == '"' {
+                        closed = true;
                         break;
                     }
-                    if q == '\\' {
+                    if backslash_escapes && q == '\\' {
                         chars.next();
                     } else if q == '`' {
                         if chars.peek() == Some(&'"') {
-                            return true;
+                            if !in_backtick {
+                                found = true;
+                                chars.next();
+                            } else {
+                                // Closing backtick of a Bash `cmd` substitution.
+                                in_backtick = false;
+                            }
+                        } else if !in_backtick {
+                            let mut look = chars.clone();
+                            let first = look.next();
+                            let second = look.peek().copied();
+                            let is_ps_esc = matches!(
+                                first,
+                                Some(
+                                    'n' | 'r'
+                                        | 't'
+                                        | '0'
+                                        | 'a'
+                                        | 'b'
+                                        | 'f'
+                                        | 'v'
+                                        | '`'
+                                        | '$'
+                                        | '\''
+                                )
+                            ) && !second.is_some_and(char::is_alphanumeric);
+                            if is_ps_esc {
+                                chars.next();
+                            } else {
+                                in_backtick = true;
+                            }
+                        } else {
+                            in_backtick = false;
                         }
-                        chars.next();
                     }
+                }
+                if !closed {
+                    balanced = false;
                 }
             }
             '#' => {
@@ -109,22 +154,61 @@ pub(crate) fn is_powershell_syntax(cmd: &str) -> bool {
                 chars.next();
                 while let Some(b) = chars.next() {
                     if b == '#' && chars.peek() == Some(&'>') {
-                        return true;
+                        chars.next();
+                        found = true;
+                        break;
                     }
                 }
             }
             '@' if matches!(chars.peek(), Some('\'' | '"')) => {
                 let mut probe = chars.clone();
-                let _q = probe.next();
+                let q = probe.next().unwrap();
+                let mut nl = false;
                 loop {
                     match probe.next() {
                         Some(' ' | '\t' | '\r') => continue,
-                        Some('\n') => return true,
+                        Some('\n') => {
+                            nl = true;
+                            break;
+                        }
                         _ => break,
+                    }
+                }
+                if nl {
+                    found = true;
+                    chars = probe;
+                    let mut line_start = true;
+                    while let Some(b) = chars.next() {
+                        if line_start && b == q && chars.peek() == Some(&'@') {
+                            chars.next();
+                            break;
+                        }
+                        line_start = b == '\n';
                     }
                 }
             }
             _ => {}
+        }
+    }
+    (found, balanced)
+}
+
+/// True when `cmd` uses PowerShell-specific syntax (`<# ... #>` block comments,
+/// `@'...'@`/`@"..."@` here-strings, backtick-escaped `"..."` quotes `` `" ``,
+/// or command-position `do { ... } until (...)` incl. Allman newlines) that
+/// must not be fed to the POSIX bash tokeniser. Respects Bash `\"` escapes,
+/// `` `cmd` `` substitutions, and heredocs so Bash commands stay on POSIX.
+pub(crate) fn is_powershell_syntax(cmd: &str) -> bool {
+    let (ps_bash, balanced_bash) = scan_ps_syntax(cmd, true);
+    if ps_bash {
+        return true;
+    }
+    // If Bash `\"` escaping left quotes unbalanced (e.g. Windows path `"C:\work\"`
+    // before `<# ... #>`), re-scan with PowerShell quoting where `\` is literal.
+    if !balanced_bash {
+        let (ps_ps, balanced_ps) = scan_ps_syntax(cmd, false);
+        if ps_ps && balanced_ps {
+            return true;
         }
     }
     let t = tokens(cmd);

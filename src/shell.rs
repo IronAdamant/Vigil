@@ -103,11 +103,13 @@ fn is_operator(t: &str) -> bool {
             .all(|c| matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\n'))
 }
 
-/// The command starts a child it does not wait for: a POSIX background `&`
-/// (never a PowerShell call operator `&` at the start of a statement), `nohup`,
-/// `disown` or `setsid`.
-pub fn detaches(cmd: &str) -> bool {
-    if crate::shell_ps::is_powershell_syntax(cmd) {
+/// Tool-aware [`detaches`]: `Bash` uses POSIX only, `PowerShell` returns false
+/// (handled separately via `Start-Process`/`Start-Job`), generic shells sniff.
+pub fn detaches_for(tool: &str, cmd: &str) -> bool {
+    if tool == "PowerShell" {
+        return false;
+    }
+    if tool != "Bash" && crate::shell_ps::is_powershell_syntax(cmd) {
         return false;
     }
     let t = tokens(cmd);
@@ -119,6 +121,13 @@ pub fn detaches(cmd: &str) -> bool {
             // `2>&1 &` tokenises as `2`, `>&`, `1`, `&`; `cmd &` at the end too.
             || (w.ends_with('&') && w.len() > 1 && !w.ends_with("&&") && !w.ends_with(">&") && i + 1 == t.len() && w != "&&")
     })
+}
+
+/// The command starts a child it does not wait for: a POSIX background `&`
+/// (never a PowerShell call operator `&` at the start of a statement), `nohup`,
+/// `disown` or `setsid`.
+pub fn detaches(cmd: &str) -> bool {
+    detaches_for("", cmd)
 }
 
 /// The command's last step is a plain `sleep` after the others finished
@@ -462,11 +471,13 @@ pub fn remote_watch(cmd: &str) -> Option<&'static str> {
     None
 }
 
-/// A timer: the command starts with `sleep` of at least `TIMER_SECS`
-/// (`sleep 150 && gh pr checks 7`, `sleep 120; tail log`), in Bash, or
-/// PowerShell's `Start-Sleep`. Run again and again it is polling.
-pub fn is_timer(cmd: &str) -> bool {
-    if crate::shell_ps::is_timer(cmd) {
+/// Tool-aware [`is_timer`]: `Bash` runs POSIX `sleep` (plus `pwsh -c` unwraps)
+/// without PowerShell syntax sniffing; `PowerShell` uses PowerShell only.
+pub fn is_timer_for(tool: &str, cmd: &str) -> bool {
+    if tool == "PowerShell" {
+        return crate::shell_ps::is_timer(cmd);
+    }
+    if tool != "Bash" && crate::shell_ps::is_timer(cmd) {
         return true;
     }
     if crate::shell_ps::unwrap_commands(cmd)
@@ -475,7 +486,7 @@ pub fn is_timer(cmd: &str) -> bool {
     {
         return true;
     }
-    if crate::shell_ps::is_powershell_syntax(cmd) {
+    if tool != "Bash" && crate::shell_ps::is_powershell_syntax(cmd) {
         return false;
     }
     let t = tokens(cmd);
@@ -496,13 +507,20 @@ pub fn is_timer(cmd: &str) -> bool {
     sleep_secs(&args).is_some_and(|s| s >= TIMER_SECS)
 }
 
+/// A timer: the command starts with `sleep` of at least `TIMER_SECS`
+/// (`sleep 150 && gh pr checks 7`, `sleep 120; tail log`), in Bash, or
+/// PowerShell's `Start-Sleep`. Run again and again it is polling.
+pub fn is_timer(cmd: &str) -> bool {
+    is_timer_for("", cmd)
+}
+
 /// The shortest `sleep` that makes a command a timer, seconds.
 pub const TIMER_SECS: u64 = 10;
 
 /// Tool-aware [`is_poll`]: respects `Bash` (POSIX) vs `PowerShell`.
 pub fn is_poll_for(tool: &str, cmd: &str, cwd: &str) -> bool {
     !runs_vigil_watch(cmd)
-        && (is_timer(cmd) || remote_watch(cmd).is_some() || is_wait_for(tool, cmd, cwd))
+        && (is_timer_for(tool, cmd) || remote_watch(cmd).is_some() || is_wait_for(tool, cmd, cwd))
 }
 
 /// A command an agent runs to pass the time until something happens: a wait

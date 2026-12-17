@@ -23,13 +23,13 @@ pub struct Tool {
 const ID: Param = Param {
     name: "id",
     kind: "string",
-    description: "The group id, as vigil_list or a check-in gives it (a Claude Code task id such as b2fiz7q0l, or g<pgid>-<start>).",
+    description: "The group id, as vigil_list or a check-in gives it (a host task id such as b2fiz7q0l, or g<pgid>-<start>).",
     required: true,
 };
 const SESSION: Param = Param {
     name: "session",
     kind: "string",
-    description: "Only this Claude Code session's groups. Default: every session.",
+    description: "Only this session's groups. Default: every session.",
     required: false,
 };
 const ALL: Param = Param {
@@ -122,7 +122,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "vigil_kill",
-        description: "Kill a group: re-check its identity, write the reason into its output, TERM the process group, KILL what is left after 2 s, and prove it is gone. Refuses Claude Code, Vigil, other users' processes, and unmarked groups unless unowned is true. Respawn with your own Bash tool.",
+        description: "Kill a group: re-check its identity, write the reason into its output, TERM the process group, KILL what is left after 2 s, and prove it is gone. Refuses host agent processes, Vigil, other users' processes, and unmarked groups unless unowned is true. Respawn with your own shell tool.",
         params: &[ID, REASON, UNOWNED, BY],
         run: run_kill,
     },

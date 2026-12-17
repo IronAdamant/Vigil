@@ -789,9 +789,9 @@ fn detaches(tool: &str, cmd: &str) -> bool {
     if tool == "PowerShell" {
         ps_detach(&cmd.to_ascii_lowercase())
     } else if tool == "run_command" && cfg!(windows) {
-        ps_detach(&cmd.to_ascii_lowercase()) || shell::detaches(cmd)
+        ps_detach(&cmd.to_ascii_lowercase()) || shell::detaches_for(tool, cmd)
     } else {
-        shell::detaches(cmd)
+        shell::detaches_for(tool, cmd)
     }
 }
 
@@ -1003,7 +1003,7 @@ fn post_tool(
         // background, counted per agent (SPEC.md section 17, 11 Dec).
         let timer_in_background = (store::safe_name(&task)
             || store::b(&input, "run_in_background"))
-            && shell::is_timer(&cmd);
+            && shell::is_timer_for(&tool, &cmd);
         let short_wait = call_began > 0
             && !call_was_bg
             && now.saturating_sub(call_began) < crate::poll::short()

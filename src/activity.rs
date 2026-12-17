@@ -78,6 +78,83 @@ fn output_candidates<'a>(snap: &'a Snapshot, path: &str) -> Vec<&'a sys::ProcInf
     }
 }
 
+fn is_setup_stmt(prog_low: &str) -> bool {
+    prog_low.starts_with('$')
+        || prog_low.contains('=')
+        || matches!(
+            prog_low,
+            "cd" | "chdir"
+                | "set-location"
+                | "sl"
+                | "push-location"
+                | "pushd"
+                | "export"
+                | "set"
+                | "mkdir"
+                | "md"
+                | "echo"
+                | "write-host"
+                | "write-output"
+                | "out-null"
+                | "true"
+                | ":"
+        )
+}
+
+/// Split a command line into candidate `(prog_stem, args)` tuples across
+/// `;`, `|`, `&&`, `||`, and newline boundaries, skipping leading setup
+/// statements (`cd`, `Set-Location`, `$env:...`, `FOO=1`) and redirections.
+fn command_candidates(cmd: &str) -> Vec<(String, Vec<String>)> {
+    let raw = crate::shell_ps::tokens(cmd);
+    let mut all = Vec::new();
+    let mut non_setup = Vec::new();
+    for seg in raw.split(|t| matches!(t.as_str(), "\n" | ";" | "|" | "&&" | "||")) {
+        let mut slice: Vec<&str> = seg
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !t.is_empty())
+            .collect();
+        while slice.first().is_some_and(|w| {
+            matches!(
+                w.to_ascii_lowercase().as_str(),
+                "&" | "." | "env" | "nohup" | "exec" | "command" | "time"
+            ) || (w.contains('=') && !w.starts_with('-') && slice.len() > 1)
+        }) {
+            slice.remove(0);
+        }
+        let Some(&first) = slice.first() else {
+            continue;
+        };
+        let first_low = first.to_ascii_lowercase();
+        let prog = crate::paths::file_name(first).to_ascii_lowercase();
+        let prog_stem = prog.strip_suffix(".exe").unwrap_or(&prog).to_string();
+        if prog_stem.is_empty() {
+            continue;
+        }
+        let args: Vec<String> = slice
+            .iter()
+            .skip(1)
+            .take_while(|t| {
+                !matches!(**t, ">" | ">>" | "<" | "<<" | "2>" | "2>>" | "1>" | "&>")
+                    && !t.starts_with('>')
+                    && !t.starts_with('<')
+            })
+            .take(4)
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let entry = (prog_stem, args);
+        if !is_setup_stmt(&first_low) {
+            non_setup.push(entry.clone());
+        }
+        all.push(entry);
+    }
+    if non_setup.is_empty() {
+        all
+    } else {
+        non_setup
+    }
+}
+
 /// Resolve a task registered without an output path (such as an AGY
 /// `IsDaemon: true` command) by matching live unclaimed processes started
 /// around or after registration whose argv matches `g.command`, preferring
@@ -93,31 +170,13 @@ fn resolve_by_command(
     // Widen lookback to 15s to cover host `WaitMsBeforeAsync` (up to 10s) when
     // PostToolUse arrives without a prior PreToolUse timestamp.
     let min_start_us = g.registered.saturating_sub(15).saturating_mul(1_000_000);
-    // Use PowerShell tokenisation so Windows backslashes (`.\stall.exe`),
-    // quoted paths with spaces, and `& "C:\...\app.exe"` stay intact.
-    let mut want_tokens: Vec<String> = crate::shell_ps::tokens(&g.command)
-        .into_iter()
-        .filter(|t| !t.is_empty() && !matches!(t.as_str(), "\n" | ";" | "|"))
-        .collect();
-    while want_tokens
-        .first()
-        .is_some_and(|w| matches!(w.as_str(), "&" | "."))
-    {
-        want_tokens.remove(0);
-    }
-    if want_tokens.is_empty() {
+    // Split multi-statement commands on `;`, `|`, `&&`, `||`, `\n` BEFORE
+    // checking argv, preserving Windows paths/quotes via `shell_ps::tokens`.
+    let candidates = command_candidates(&g.command);
+    if candidates.is_empty() {
         return false;
     }
     let want_cmd = g.command.trim().to_ascii_lowercase();
-    let want_prog = crate::paths::file_name(&want_tokens[0]).to_ascii_lowercase();
-    let want_prog_stem = want_prog.strip_suffix(".exe").unwrap_or(&want_prog);
-    let want_args: Vec<String> = want_tokens
-        .iter()
-        .skip(1)
-        .take_while(|t| !matches!(t.as_str(), ";" | "|" | "&&" | "||" | ">" | ">>" | "<"))
-        .take(4)
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
     let me = std::process::id() as i32;
 
     let mut best: Option<(&sys::ProcInfo, bool)> = None;
@@ -140,14 +199,17 @@ fn resolve_by_command(
         let joined = av.join(" ").to_ascii_lowercase();
         let prog = crate::paths::file_name(&av[0]).to_ascii_lowercase();
         let prog_stem = prog.strip_suffix(".exe").unwrap_or(&prog);
-        let args_match = want_args.iter().all(|al| {
-            let af = crate::paths::file_name(al);
-            av.iter().skip(1).any(|a| {
-                let low = a.to_ascii_lowercase();
-                low == *al || (!af.is_empty() && crate::paths::file_name(&low) == af)
-            })
-        });
-        let cmd_match = joined.contains(&want_cmd) || (prog_stem == want_prog_stem && args_match);
+        let cmd_match = joined.contains(&want_cmd)
+            || candidates.iter().any(|(want_stem, want_args)| {
+                prog_stem == *want_stem
+                    && want_args.iter().all(|al| {
+                        let af = crate::paths::file_name(al);
+                        av.iter().skip(1).any(|a| {
+                            let low = a.to_ascii_lowercase();
+                            low == *al || (!af.is_empty() && crate::paths::file_name(&low) == af)
+                        })
+                    })
+            });
         if !cmd_match {
             continue;
         }

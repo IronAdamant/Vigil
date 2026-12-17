@@ -1388,3 +1388,236 @@ fn p2_concurrent_expect_preserves_every_decision_log_entry() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn p3_bash_backtick_timer_detach_wait_backslash_heredoc_and_ps_winpath() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-p3-shell-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("project");
+    let state = root.join("state");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let st = vigil::store::Store::at(&state);
+    let cwd_j = vigil::json::Value::str(dir.display().to_string()).to_json();
+
+    // 1. Claude Code Bash background timer with backtick substitution triggers polling.
+    let bt_timer = r#"sleep 120 && echo "at `date`""#;
+    let bt_timer_j = vigil::json::Value::str(bt_timer).to_json();
+    let mut nudged = false;
+    for i in 1..=4 {
+        let post = format!(
+            r#"{{"session_id":"p3-bash-poll","cwd":{cwd_j},"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"tu-bt-{i}","tool_input":{{"command":{bt_timer_j},"run_in_background":true}},"tool_response":{{"backgroundTaskId":"t-bt-{i}"}}}}"#
+        );
+        let (_, out, _) = run_vigil(&state, &dir, &["hook", "post-tool"], Some(&post));
+        if out.contains("short wait") || out.contains("polling") {
+            nudged = true;
+        }
+    }
+    assert!(
+        !st.list("polls").is_empty() && nudged,
+        "Bash backtick timer bypassed polling detection"
+    );
+
+    // 2. Claude Code Bash detach with backtick substitution writes pending/.
+    let bt_detach = r#"echo "at `date`" && nohup ./srv &"#;
+    let bt_detach_j = vigil::json::Value::str(bt_detach).to_json();
+    let pre_dt = format!(
+        r#"{{"session_id":"p3-bash-dt","cwd":{cwd_j},"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"dt-1","tool_input":{{"command":{bt_detach_j}}}}}"#
+    );
+    run_vigil(&state, &dir, &["hook", "pre-tool"], Some(&pre_dt));
+    assert!(
+        st.read("pending", "p3-bash-dt-dt-1").is_some(),
+        "Bash backtick detach did not write pending/"
+    );
+
+    // 3. AGY run_command Bash wait with backtick substitution sets in_wait_id.
+    let bt_wait = r#"echo "done at `date`" && wait $pid"#;
+    let bt_wait_j = vigil::json::Value::str(bt_wait).to_json();
+    let pre_agy1 = format!(
+        r#"{{"hookEventName":"PreToolUse","conversationId":"p3-agy-bt","cwd":{cwd_j},"toolCall":{{"id":"a1","name":"run_command","args":{{"CommandLine":{bt_wait_j}}}}}}}"#
+    );
+    run_vigil(&state, &dir, &["hook", "pre-tool"], Some(&pre_agy1));
+    assert_eq!(
+        vigil::model::Waiter::load(&st, "p3-agy-bt", "main").in_wait_id,
+        "a1",
+        "AGY Bash backtick wait did not set in_wait_id"
+    );
+
+    // 4. AGY run_command Bash <<\EOF heredoc containing <# ... #> before wait sets in_wait_id.
+    let bs_heredoc = "cat <<\\EOF\n<#\nhello\n#>\nEOF\nwait $pid";
+    let bs_heredoc_j = vigil::json::Value::str(bs_heredoc).to_json();
+    let pre_agy2 = format!(
+        r#"{{"hookEventName":"PreToolUse","conversationId":"p3-agy-hd","cwd":{cwd_j},"toolCall":{{"id":"a2","name":"run_command","args":{{"CommandLine":{bs_heredoc_j}}}}}}}"#
+    );
+    run_vigil(&state, &dir, &["hook", "pre-tool"], Some(&pre_agy2));
+    assert_eq!(
+        vigil::model::Waiter::load(&st, "p3-agy-hd", "main").in_wait_id,
+        "a2",
+        "AGY Bash <<\\EOF heredoc wait did not set in_wait_id"
+    );
+
+    // 5. AGY run_command PowerShell Windows path "C:\work\" before <# " ; wait ; " #> is NOT a wait.
+    let ps_winpath = r#"Write-Host "C:\work\"; <# " ; wait ; " #>"#;
+    let ps_winpath_j = vigil::json::Value::str(ps_winpath).to_json();
+    let pre_agy3 = format!(
+        r#"{{"hookEventName":"PreToolUse","conversationId":"p3-agy-wp","cwd":{cwd_j},"toolCall":{{"id":"a3","name":"run_command","args":{{"CommandLine":{ps_winpath_j}}}}}}}"#
+    );
+    run_vigil(&state, &dir, &["hook", "pre-tool"], Some(&pre_agy3));
+    assert_eq!(
+        vigil::model::Waiter::load(&st, "p3-agy-wp", "main").in_wait_id,
+        "",
+        "PowerShell Windows path before <# ... #> falsely set in_wait_id"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p3_agy_is_daemon_multi_statement_semi_pipe_env_and_cd() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-p3-multi-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("project");
+    let state = root.join("state");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+
+    let exe_name = if cfg!(windows) { "stall.exe" } else { "stall" };
+    let local_exe = dir.join(exe_name);
+    std::fs::copy(stall_exe(), &local_exe).unwrap();
+
+    let rel = if cfg!(windows) {
+        format!(".\\{exe_name}")
+    } else {
+        format!("./{exe_name}")
+    };
+    let cases = [
+        ("p3-semi", format!("\"{rel}\" light p3-semi; echo started")),
+        ("p3-pipe", format!("\"{rel}\" light p3-pipe | Out-Null")),
+        ("p3-env", format!("$env:FOO='1'; {rel} light p3-env")),
+        (
+            "p3-cd",
+            format!("cd \"{}\"; {rel} light p3-cd", dir.display()),
+        ),
+    ];
+
+    let mut guards = Vec::new();
+    for (tag, _) in &cases {
+        let mut cmd = Command::new(&local_exe);
+        cmd.args(["light", tag])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        guards.push(TreeGuard {
+            child: cmd.spawn().unwrap(),
+        });
+    }
+
+    let cwd_j = vigil::json::Value::str(dir.display().to_string()).to_json();
+    for (tag, cmd_str) in &cases {
+        let cmd_j = vigil::json::Value::str(cmd_str.clone()).to_json();
+        let pre = format!(
+            r#"{{"hookEventName":"PreToolUse","conversationId":"sess-p3-multi","cwd":{cwd_j},"toolCall":{{"id":"{tag}","name":"run_command","args":{{"CommandLine":{cmd_j},"toolSummary":"daemon","IsDaemon":true}}}}}}"#
+        );
+        run_vigil(&state, &dir, &["hook", "pre-tool"], Some(&pre));
+        let post = format!(
+            r#"{{"hookEventName":"PostToolUse","conversationId":"sess-p3-multi","cwd":{cwd_j},"toolCall":{{"id":"{tag}","name":"run_command","args":{{"CommandLine":{cmd_j},"toolSummary":"daemon","IsDaemon":true}}}}}}"#
+        );
+        run_vigil(&state, &dir, &["hook", "post-tool"], Some(&post));
+    }
+
+    let (_, list_out, _) = run_vigil(
+        &state,
+        &dir,
+        &["list", "--session", "sess-p3-multi", "--json"],
+        None,
+    );
+    let v = vigil::json::parse(&list_out).unwrap();
+    let groups = v.get("groups").and_then(|g| g.as_array()).unwrap();
+    let mut seen_pgids = std::collections::HashSet::new();
+    for (tag, _) in &cases {
+        let id = format!("agy-{tag}");
+        let row = groups
+            .iter()
+            .find(|g| g.get("id").and_then(|x| x.as_str()) == Some(id.as_str()))
+            .unwrap_or_else(|| panic!("missing {id} in:\n{list_out}"));
+        let pgid = row.get("pgid").and_then(|x| x.as_u64()).unwrap_or(0);
+        assert!(pgid > 0, "{tag} failed to resolve:\n{list_out}");
+        assert!(
+            seen_pgids.insert(pgid),
+            "{tag} collided on pgid {pgid}:\n{list_out}"
+        );
+    }
+    drop(guards);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p3_prune_calls_subcommand_help_and_host_neutral_tools() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-p3-low-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("project");
+    let state = root.join("state");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let st = vigil::store::Store::at(&state);
+    let now = vigil::store::now();
+    let old = now.saturating_sub(10 * 86_400);
+
+    st.write(
+        "calls",
+        "old-sess-c1",
+        &vigil::json::Value::obj(vec![
+            ("at", vigil::json::Value::uint(old)),
+            ("background", vigil::json::Value::Bool(true)),
+        ]),
+    )
+    .unwrap();
+    let _ = run_vigil(
+        &state,
+        &dir,
+        &["list", "--session", "other-sess", "--json"],
+        None,
+    );
+    assert!(
+        st.read("calls", "old-sess-c1").is_none(),
+        "10d-old calls/ record was not pruned"
+    );
+
+    for args in [
+        &["list", "--help"][..],
+        &["expect", "--help"][..],
+        &["kill", "-h"][..],
+    ] {
+        let (code, out, err) = run_vigil(&state, &dir, args, None);
+        assert_eq!(code, 0, "{args:?} exited {code}: {err}");
+        assert!(out.contains("Usage:"), "{args:?} missing usage: {out}");
+    }
+
+    for tool in vigil::tools::TOOLS {
+        assert!(
+            !tool.description.contains("Claude Code") && !tool.description.contains("Bash tool"),
+            "tool {} not host-neutral: {}",
+            tool.name,
+            tool.description
+        );
+        for p in tool.params {
+            assert!(
+                !p.description.contains("Claude Code") && !p.description.contains("Bash tool"),
+                "param {}.{} not host-neutral: {}",
+                tool.name,
+                p.name,
+                p.description
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

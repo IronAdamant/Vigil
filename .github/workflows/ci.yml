@@ -31,11 +31,10 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 
-      # macOS and Windows run everything, the process scenarios included
-      # (macOS compiles the stall fixtures with cc; Windows builds the stall
-      # example and runs them through Git Bash). Linux is not supported (left
-      # to forks, SPEC.md 14); it builds Vigil and runs the portable tests, so
-      # a fork starts from code that compiles.
+      # macOS, Linux, and Windows run everything (macOS compiles the stall
+      # fixtures with cc; Windows builds the stall example and runs them
+      # through Git Bash; Linux runs the /proc backend and portable tests,
+      # SPEC.md 14).
       - name: Test
         run: cargo test --locked
 
