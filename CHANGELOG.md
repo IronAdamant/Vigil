@@ -48,9 +48,10 @@ From a field report and code review:
   sessions ended; updated `SPEC.md` section 14 to match the Linux backend.
 - **Antigravity (AGY) host fixes**: extracted background task ids and log paths
   from AGY tool responses and `IsDaemon: true` calls so background commands are
-  registered; stopped treating PowerShell's prefix call operator `&` as a POSIX
-  detach; replaced Claude Code-specific `run_in_background` wording in nudges
-  and check-in reminders with host-neutral phrasing.
+  registered, resolving log-less daemon tasks by live start time, command line,
+  and working directory; stopped treating PowerShell's prefix call operator `&`
+  as a POSIX detach; replaced Claude Code-specific `run_in_background` wording
+  in nudges and check-in reminders with host-neutral phrasing.
 
 ## 0.3.0 (2026-12-13)
 

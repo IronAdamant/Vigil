@@ -72,6 +72,69 @@ fn take_here_string(
     true
 }
 
+/// True when `cmd` uses PowerShell-specific syntax (`<# ... #>` block comments,
+/// `@'...'@`/`@"..."@` here-strings, or `do { ... } until (...)`) that must not
+/// be fed to the POSIX bash tokeniser.
+pub(crate) fn is_powershell_syntax(cmd: &str) -> bool {
+    let mut chars = cmd.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                while let Some(q) = chars.next() {
+                    if q == '\'' && chars.peek() == Some(&'\'') {
+                        chars.next();
+                    } else if q == '\'' {
+                        break;
+                    }
+                }
+            }
+            '"' => {
+                while let Some(q) = chars.next() {
+                    if q == '"' {
+                        break;
+                    }
+                    if q == '`' {
+                        chars.next();
+                    }
+                }
+            }
+            '#' => {
+                while chars.peek().is_some_and(|&n| n != '\n') {
+                    chars.next();
+                }
+            }
+            '<' if chars.peek() == Some(&'#') => {
+                chars.next();
+                while let Some(b) = chars.next() {
+                    if b == '#' && chars.peek() == Some(&'>') {
+                        return true;
+                    }
+                }
+            }
+            '@' if matches!(chars.peek(), Some('\'' | '"')) => {
+                let mut probe = chars.clone();
+                let _q = probe.next();
+                loop {
+                    match probe.next() {
+                        Some(' ' | '\t' | '\r') => continue,
+                        Some('\n') => return true,
+                        _ => break,
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let t = tokens(cmd);
+    let has_do_brace = t
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("do") && w[1] == "{");
+    let has_until_paren = t
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case("until") && w[1] == "(");
+    has_do_brace && has_until_paren
+}
+
 /// Tokenise a PowerShell command line into words and structural separators.
 ///
 /// Drops `#` line comments and `<# ... #>` block comments outside quotes,
@@ -91,7 +154,7 @@ pub(crate) fn tokens(cmd: &str) -> Vec<String> {
     };
     while let Some(c) = chars.next() {
         match c {
-            '@' if cur.is_empty() && !quoted && matches!(chars.peek(), Some('\'' | '"')) => {
+            '@' if !quoted && matches!(chars.peek(), Some('\'' | '"')) => {
                 let q = *chars.peek().unwrap();
                 if take_here_string(&mut chars, q, &mut cur) {
                     quoted = true;

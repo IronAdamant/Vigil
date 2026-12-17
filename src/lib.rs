@@ -12,6 +12,7 @@ pub mod json;
 pub mod kill;
 pub mod mcp;
 pub mod model;
+mod model_session;
 pub mod ops;
 pub mod paths;
 pub mod poll;

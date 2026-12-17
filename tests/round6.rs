@@ -775,3 +775,288 @@ fn findings_3_5_8_agy_background_ampersand_and_host_neutral_nudges() {
     assert!(!reply.contains("run_in_background"), "{reply}");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn p1_duration_overflow_and_bounds_rejected_cli_and_mcp() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-p1-dur-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let st = vigil::store::Store::at(&state);
+
+    let now = 2_000_000_000u64;
+    vigil::model::Group {
+        id: "twrap".into(),
+        class: "task".into(),
+        kind: "shell".into(),
+        session: "sess-wrap".into(),
+        agent: "main".into(),
+        command: "cargo test".into(),
+        registered: now - 60,
+        pgid: 99999,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+
+    for args in [
+        &["expect", "twrap", "+5124095576030432h", "--json"][..],
+        &["expect", "twrap", "+999999999h"][..],
+        &["expect", "twrap", "+0s"][..],
+        &["expect", "twrap", "-5m"][..],
+        &["expect", "twrap", "++12m"][..],
+        &["keep", "twrap", "--until", "18446744073709551615"][..],
+        &["snooze", "twrap", "999999999h"][..],
+    ] {
+        let o = Command::new(env!("CARGO_BIN_EXE_vigil"))
+            .args(args)
+            .env("VIGIL_STATE_DIR", &state)
+            .env("VIGIL_NOW", now.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(2),
+            "expected error for {args:?}, got stdout={} stderr={}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    // MCP vigil_expect also rejects overflow durations cleanly.
+    let mut mcp = Command::new(env!("CARGO_BIN_EXE_vigil"))
+        .arg("mcp")
+        .env("VIGIL_STATE_DIR", &state)
+        .env("VIGIL_NOW", now.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut stdin = mcp.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"vigil_expect","arguments":{{"id":"twrap","duration":"+5124095576030432h"}}}}}}"#
+        )
+        .unwrap();
+    }
+    let out = mcp.wait_with_output().unwrap();
+    let line = String::from_utf8_lossy(&out.stdout);
+    assert!(line.contains(r#""isError":true"#), "{line}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p1_powershell_multiline_comments_and_here_strings_never_leak_to_posix() {
+    use vigil::shell::is_wait;
+    let non_waits = [
+        "do {\n  cargo test\n}\nuntil ($LASTEXITCODE -eq 0)",
+        "<#\nwait\n#> cargo test",
+        "Set-Content out.txt @'\nit's fine\nwait\n'@",
+        "$x=@'\nit's fine\nWait-Process -Id 1\n'@",
+        "$x=@\"\nit's fine\nwait\n\"@",
+    ];
+    for cmd in non_waits {
+        assert!(!is_wait(cmd), "falsely flagged as wait:\n{cmd}");
+    }
+    // Positive multiline PowerShell waits still work.
+    assert!(is_wait("do {\n  Start-Sleep 2\n}\nuntil (Test-Path ready)"));
+    assert!(is_wait("<#\ncomment\n#> Wait-Process -Id 9"));
+
+    // Verify through AGY PreToolUse hook that in_wait_id stays empty for all non-waits.
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-p1-ps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    let dir = root.join("project");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let cwd_j = vigil::json::Value::str(dir.display().to_string()).to_json();
+    for (idx, cmd) in non_waits.iter().enumerate() {
+        let cmd_j = vigil::json::Value::str(*cmd).to_json();
+        let pre = format!(
+            r#"{{"hookEventName":"PreToolUse","conversationId":"conv-ps","cwd":{cwd_j},"toolCall":{{"id":"c-{idx}","name":"run_command","args":{{"CommandLine":{cmd_j},"toolSummary":"run"}}}}}}"#
+        );
+        run_vigil(&state, &dir, &["hook", "pre-tool"], Some(&pre));
+        let w = vigil::model::Waiter::load(&vigil::store::Store::at(&state), "conv-ps", "main");
+        assert!(
+            w.in_wait_id.is_empty(),
+            "in_wait_id falsely set for:\n{cmd}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p1_agy_is_daemon_without_log_path_resolves_monitors_and_kills() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-p1-daemon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("project");
+    let state = root.join("state");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+
+    // Spawn a real daemon process with NO redirected log file (Stdio::null).
+    let mut cmd = Command::new(stall_exe());
+    cmd.args(["light", "agy-daemon-marker-77"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _guard = TreeGuard {
+        child: cmd.spawn().unwrap(),
+    };
+
+    let cwd_j = vigil::json::Value::str(dir.display().to_string()).to_json();
+    let cmdline = format!("{} light agy-daemon-marker-77", stall_exe().display());
+    let cmd_j = vigil::json::Value::str(&cmdline).to_json();
+    let post = format!(
+        r#"{{"hookEventName":"PostToolUse","conversationId":"conv-d","cwd":{cwd_j},"toolCall":{{"id":"call-d99","name":"run_command","args":{{"CommandLine":{cmd_j},"toolSummary":"daemon","IsDaemon":true}}}}}}"#
+    );
+    run_vigil(&state, &dir, &["hook", "post-tool"], Some(&post));
+
+    // Sample twice 1.1s apart; daemon must resolve (pgid > 0) and read busy.
+    let _ = run_vigil(&state, &dir, &["list"], None);
+    std::thread::sleep(Duration::from_millis(1100));
+    let (_, list_out, _) = run_vigil(&state, &dir, &["list", "--json"], None);
+    let v = vigil::json::parse(&list_out).unwrap();
+    let row = v
+        .get("groups")
+        .and_then(|g| g.as_array())
+        .unwrap()
+        .iter()
+        .find(|g| g.get("id").and_then(|x| x.as_str()) == Some("agy-call-d99"))
+        .unwrap_or_else(|| panic!("agy-call-d99 missing from list: {list_out}"));
+    let pgid = row.get("pgid").and_then(|x| x.as_u64()).unwrap_or(0);
+    let st_text = row.get("state").and_then(|x| x.as_str()).unwrap_or("");
+    assert!(pgid > 0, "daemon never resolved: {row:?}");
+    assert!(st_text.starts_with("busy"), "expected busy, got {row:?}");
+
+    let (code, kill_out, kill_err) = run_vigil(&state, &dir, &["kill", "agy-call-d99"], None);
+    assert_eq!(code, 0, "{kill_out}{kill_err}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn p1_old_unsampled_session_pruned_and_ended_subagent_monitor_not_waiting() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-p1-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    let dir = root.join("project");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let st = vigil::store::Store::at(&state);
+
+    let now = 2_000_000_000u64;
+    let old = now - 10 * 86_400;
+    vigil::model::Session {
+        id: "old-unsampled".into(),
+        project: "/tmp/p".into(),
+        started: old,
+        ended: old + 60,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+    // 10 groups with pgid==0 and NO Activity file (gone_at == 0).
+    for i in 0..10 {
+        vigil::model::Group {
+            id: format!("unsamp-{i}"),
+            class: "task".into(),
+            kind: "shell".into(),
+            session: "old-unsampled".into(),
+            agent: "main".into(),
+            command: "echo hi".into(),
+            registered: old,
+            pgid: 0,
+            ..Default::default()
+        }
+        .save(&st)
+        .unwrap();
+    }
+
+    // Also a Monitor owned by a sub-agent that has already stopped (ended_at > 0).
+    vigil::model::Session {
+        id: "live-s".into(),
+        project: dir.display().to_string(),
+        started: now - 300,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+    vigil::model::Group {
+        id: "mon-ended-agent".into(),
+        class: "task".into(),
+        kind: "monitor".into(),
+        session: "live-s".into(),
+        agent: "sub-1".into(),
+        agent_type: "code-reviewer".into(),
+        command: "until grep -q DONE x.log; do sleep 2; done".into(),
+        registered: now - 200,
+        expires: now + 600,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+    vigil::model::Waiter {
+        session: "live-s".into(),
+        agent: "sub-1".into(),
+        agent_type: "code-reviewer".into(),
+        ended_at: now - 50,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+
+    // Unscoped `list` prunes old-unsampled AND hides ended sub-agent's monitor.
+    let o_live = Command::new(env!("CARGO_BIN_EXE_vigil"))
+        .args(["list", "--json"])
+        .env("VIGIL_STATE_DIR", &state)
+        .env("VIGIL_NOW", now.to_string())
+        .output()
+        .unwrap();
+    assert_eq!(o_live.status.code(), Some(0));
+    let v_live = vigil::json::parse(&String::from_utf8_lossy(&o_live.stdout)).unwrap();
+    assert!(
+        v_live
+            .get("groups")
+            .and_then(|x| x.as_array())
+            .unwrap()
+            .is_empty(),
+        "ended sub-agent monitor shown live: {v_live:?}"
+    );
+    assert!(
+        vigil::model::Session::load(&st, "old-unsampled").is_none(),
+        "old-unsampled session was not pruned"
+    );
+    assert!(
+        vigil::model::Group::load(&st, "unsamp-0").is_none(),
+        "unsampled group of old ended session was not pruned"
+    );
+
+    // `list --all` shows it as ended (agent stopped), NOT waiting.
+    let o_all = Command::new(env!("CARGO_BIN_EXE_vigil"))
+        .args(["list", "--all", "--json"])
+        .env("VIGIL_STATE_DIR", &state)
+        .env("VIGIL_NOW", now.to_string())
+        .output()
+        .unwrap();
+    let v_all = vigil::json::parse(&String::from_utf8_lossy(&o_all.stdout)).unwrap();
+    let rows = v_all.get("groups").and_then(|x| x.as_array()).unwrap();
+    assert_eq!(rows.len(), 1, "{v_all:?}");
+    assert_eq!(
+        rows[0].get("state").and_then(|x| x.as_str()),
+        Some("ended (agent stopped)")
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -57,6 +57,10 @@ fn state(
             format!("finished ({})", g.finished)
         } else if g.expires > 0 && now >= g.expires {
             "expired".into()
+        } else if monitor_owner_ended(st, g).is_some() {
+            "ended (agent stopped)".into()
+        } else if monitor_session_ended(st, g, now).is_some() {
+            "ended (session ended)".into()
         } else if detect::cannot_arrive_for(st, g, snap, now).is_some() {
             "cannot-arrive".into()
         } else {
@@ -134,14 +138,37 @@ pub enum Ended {
     Within(u64),
 }
 
+fn monitor_owner_ended(st: &Store, g: &Group) -> Option<u64> {
+    if g.session.is_empty() || g.agent.is_empty() || g.agent == "main" {
+        return None;
+    }
+    let at = crate::model::Waiter::load(st, &g.session, &g.agent).ended_at;
+    (at > 0).then_some(at)
+}
+
+fn monitor_session_ended(st: &Store, g: &Group, now: u64) -> Option<u64> {
+    if g.session.is_empty() || detect::session_alive(st, &g.session, now) {
+        return None;
+    }
+    crate::model::Session::load(st, &g.session)
+        .filter(|s| s.ended > 0)
+        .map(|s| s.ended)
+}
+
 /// When a group ended, if it has: the moment it was seen gone, or for a
-/// Monitor when it finished or expired.
-fn ended_at(g: &Group, a: &Activity, now: u64) -> Option<u64> {
+/// Monitor when it finished, expired, or its owning agent/session ended.
+fn ended_at(st: &Store, g: &Group, a: &Activity, now: u64) -> Option<u64> {
     if g.kind == "monitor" {
         if !g.finished.is_empty() {
             return Some(g.finished_at.max(1));
         }
-        return (g.expires > 0 && now >= g.expires).then_some(g.expires);
+        if g.expires > 0 && now >= g.expires {
+            return Some(g.expires);
+        }
+        if let Some(at) = monitor_owner_ended(st, g) {
+            return Some(at);
+        }
+        return monitor_session_ended(st, g, now);
     }
     (a.gone_at > 0).then_some(a.gone_at)
 }
@@ -186,7 +213,7 @@ pub fn list(st: &Store, ended: Ended, session: Option<&str>) -> Result<Answer, S
     let mut live_groups = Vec::new();
     for g in &groups {
         let a = Activity::load(st, &g.id);
-        if ended_at(g, &a, now).is_none() {
+        if ended_at(st, g, &a, now).is_none() {
             live_groups.push(g.clone());
         }
         acts.insert(g.id.clone(), a);
@@ -194,7 +221,7 @@ pub fn list(st: &Store, ended: Ended, session: Option<&str>) -> Result<Answer, S
     for g in groups.iter().filter(|g| in_scope(g, session)) {
         let a = acts.get(&g.id).cloned().unwrap_or_default();
         let d = Decision::load(st, &g.id);
-        if let Some(at) = ended_at(g, &a, now) {
+        if let Some(at) = ended_at(st, g, &a, now) {
             match ended {
                 Ended::Hidden => continue,
                 Ended::Within(w) if now.saturating_sub(at) > w => {
@@ -462,7 +489,12 @@ fn decided(st: &Store, d: &mut Decision, now: u64, line: String) -> Result<(), S
 fn duration(text: &str) -> Result<u64, String> {
     parse_duration(text)
         .filter(|d| *d > 0)
-        .ok_or_else(|| format!("vigil: not a duration: {text:?} (use 90s, 20m, 1h30m)"))
+        .ok_or_else(|| format!("vigil: not a duration: {text:?} (use 90s, 20m, 1h30m; max 3650d)"))
+}
+
+fn add_secs(base: u64, delta: u64, text: &str) -> Result<u64, String> {
+    base.checked_add(delta)
+        .ok_or_else(|| format!("vigil: duration out of range: {text:?}"))
 }
 
 fn done(id: &str, text: String) -> Answer {
@@ -489,12 +521,12 @@ pub fn expect(st: &Store, id: &str, dur: &str, by: &str) -> Result<Answer, Strin
     let (secs, deadline) = match dur.trim().strip_prefix('+') {
         Some(rest) => {
             let more = duration(rest)?;
-            (running.saturating_add(more), now.saturating_add(more))
+            (add_secs(running, more, dur)?, add_secs(now, more, dur)?)
         }
         None => {
             let total = duration(dur)?;
             let base = if g.registered > 0 { g.registered } else { now };
-            (total, base.saturating_add(total))
+            (total, add_secs(base, total, dur)?)
         }
     };
     let mut d = Decision::load(st, &g.id);
@@ -544,7 +576,7 @@ pub fn keep(st: &Store, id: &str, until: Option<&str>, by: &str) -> Result<Answe
     let mut d = Decision::load(st, &g.id);
     d.keep = true;
     d.keep_until = match until {
-        Some(u) => now + duration(u)?,
+        Some(u) => add_secs(now, duration(u)?, u)?,
         None => 0,
     };
     let span = match until {
@@ -567,7 +599,7 @@ pub fn snooze(st: &Store, id: &str, dur: &str, by: &str) -> Result<Answer, Strin
     let secs = duration(dur)?;
     let now = store::now();
     let mut d = Decision::load(st, &g.id);
-    d.snooze_until = now + secs;
+    d.snooze_until = add_secs(now, secs, dur)?;
     decided(
         st,
         &mut d,

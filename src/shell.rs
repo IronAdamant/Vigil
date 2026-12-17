@@ -107,6 +107,9 @@ fn is_operator(t: &str) -> bool {
 /// (never a PowerShell call operator `&` at the start of a statement), `nohup`,
 /// `disown` or `setsid`.
 pub fn detaches(cmd: &str) -> bool {
+    if crate::shell_ps::is_powershell_syntax(cmd) {
+        return false;
+    }
     let t = tokens(cmd);
     t.iter().enumerate().any(|(i, w)| {
         (w == "&" && i > 0 && !is_operator(&t[i - 1]) && t[i - 1] != "{" && t[i - 1] != "}")
@@ -124,6 +127,9 @@ pub fn detaches(cmd: &str) -> bool {
 /// together, and the one before it is blocked, not finished (adversarial
 /// run 2, 6 Dec).
 pub fn ends_in_sleep(cmd: &str) -> bool {
+    if crate::shell_ps::is_powershell_syntax(cmd) {
+        return crate::shell_ps::ends_in_start_sleep(cmd);
+    }
     let t = tokens(cmd);
     let prefix = |w: &str| {
         matches!(
@@ -377,6 +383,9 @@ fn command_words(t: &[String]) -> Vec<usize> {
 }
 
 fn is_wait_flat(cmd: &str) -> bool {
+    if crate::shell_ps::is_powershell_syntax(cmd) {
+        return crate::shell_ps::is_wait_flat(cmd);
+    }
     let t = tokens(cmd);
     let pos = command_words(&t);
     let has = |w: &str| pos.iter().any(|&i| t[i] == w);
@@ -450,6 +459,9 @@ pub fn is_timer(cmd: &str) -> bool {
         .any(|inner| crate::shell_ps::is_timer(inner))
     {
         return true;
+    }
+    if crate::shell_ps::is_powershell_syntax(cmd) {
+        return false;
     }
     let t = tokens(cmd);
     let Some(&i) = command_words(&t)
@@ -581,6 +593,9 @@ pub fn expand_vars(word: &str, cmd: &str, env: Env) -> Option<String> {
 }
 
 fn file_wait_flat(cmd: &str, env: Option<Env>) -> Option<FileWait> {
+    if crate::shell_ps::is_powershell_syntax(cmd) {
+        return crate::shell_ps::file_wait_flat(cmd, env);
+    }
     let t = tokens(cmd);
     if !is_wait_flat(cmd) {
         return None;

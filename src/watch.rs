@@ -154,13 +154,19 @@ pub fn prune(st: &Store, now: u64) {
     let mut live_sessions = std::collections::BTreeSet::new();
     for g in Group::all(st) {
         let a = Activity::load(st, &g.id);
+        let sess_ended = Session::load(st, &g.session).map(|s| s.ended).unwrap_or(0);
         let gone_at = if g.kind == "monitor" {
-            g.finished_at.max(g.expires)
-        } else {
+            g.finished_at.max(g.expires).max(sess_ended)
+        } else if a.gone_at > 0 {
             a.gone_at
+        } else if g.pgid == 0 && sess_ended > 0 {
+            // Unsampled group from an ended session: use session end time so
+            // old unsampled records do not pin the session forever.
+            sess_ended
+        } else {
+            0
         };
-        let ended =
-            g.session.is_empty() || Session::load(st, &g.session).is_some_and(|s| s.ended > 0);
+        let ended = g.session.is_empty() || sess_ended > 0;
         if ended && old(gone_at) {
             st.remove("groups", &g.id);
             st.remove("activity", &g.id);
