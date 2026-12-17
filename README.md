@@ -56,7 +56,7 @@ All `unsafe` code and OS calls live strictly inside `src/sys/`:
 
 `SPEC.md` is the authoritative specification; [AGENTS.md](AGENTS.md) is the agent contract.
 
-### What's New in Section 2 (`v0.3.0`)
+### Highlights (`v0.3.0` + Unreleased)
 
 1. **Native Linux `/proc` + `pidfd` backend (`src/sys/linux.rs`, `src/sys/procfs.rs`):** Full process metadata, CPU/disk I/O, open file descriptors, TCP socket ownership, `pidfd_open` + `poll` exit wake-ups, and `killpg` / `pidfd_send_signal` signalling with zero external crates and zero `libc` dependency. Live Linux tests live in `tests/sys_linux.rs`.
 2. **PowerShell wait-pattern recognition (`src/shell_ps.rs`, `src/shell.rs`):** Static recognition (zero execution) of `Wait-Process`, `Wait-Job`, `Start-Sleep` timers and polling loops, `Select-String` polling loops, `while (... Test-Path ...)`, `Get-Content ... -Wait`, `Set-Location`, `.ps1` scripts, and `powershell`/`pwsh -Command` wrappers, including `FileWait` extraction for `cannot-arrive` checks. `PreToolUse` records waits for `Bash`, `PowerShell`, and AGY `run_command`.
@@ -207,7 +207,7 @@ vigil list [--all | --since DURATION] [--session ID] [--json]
 vigil stale [--session ID] [--json]
 vigil show ID [--json]
 vigil watch [--session ID] [--once]
-vigil expect ID DURATION      vigil keep ID [--until DURATION]
+vigil expect ID [+]DURATION   vigil keep ID [--until DURATION]
 vigil snooze ID DURATION      vigil release ID
 vigil kill ID [--reason TEXT] [--unowned] [--json]
 vigil scan [--json]           vigil hook EVENT       vigil ready [--json]
@@ -230,7 +230,7 @@ vigil: ttest "run the test suite" (waited-on-and-idle, task, owner main, session
     | Tests:       48 passed, 48 total
     | Ran all test suites.
   narrower:  its output already holds a final summary, so the results above are final; if you rerun it, add the runner's exit flag (--forceExit, --watch=false, `vitest run`)
-  decide:    vigil expect ttest <duration> | vigil keep ttest | vigil snooze ttest <duration> | vigil kill ttest
+  decide:    vigil expect ttest <duration> (expect <duration>: the run's whole length, from its start; +<duration> from now) | vigil keep ttest | vigil snooze ttest <duration> | vigil kill ttest
 ```
 
 ### State & Configuration

@@ -66,7 +66,58 @@ impl Snapshot {
             && g.iter()
                 .all(|p| p.ppid <= 1 || g.iter().any(|q| q.pid == p.ppid))
     }
+
+    /// `seeds` plus every live descendant of theirs (and any sub-group a
+    /// descendant leads), capped at `MAX_TREE_PROCS` to bound work.
+    pub fn descendants<'a>(&'a self, seeds: &[&'a ProcInfo]) -> Vec<&'a ProcInfo> {
+        if seeds.is_empty() {
+            return Vec::new();
+        }
+        let mut children: HashMap<i32, Vec<&ProcInfo>> = HashMap::new();
+        for p in self.mine() {
+            if p.ppid > 1 {
+                children.entry(p.ppid).or_default().push(p);
+            }
+        }
+        let mut seen = std::collections::HashSet::with_capacity(seeds.len() * 2);
+        let mut out: Vec<&ProcInfo> = Vec::with_capacity(seeds.len() * 2);
+        for &p in seeds {
+            if seen.insert(p.pid) {
+                out.push(p);
+            }
+        }
+        let mut i = 0;
+        while i < out.len() && out.len() < MAX_TREE_PROCS {
+            let parent = out[i];
+            if let Some(kids) = children.get(&parent.pid) {
+                for &c in kids {
+                    if c.start_us >= parent.start_us && seen.insert(c.pid) {
+                        out.push(c);
+                        if out.len() >= MAX_TREE_PROCS {
+                            break;
+                        }
+                    }
+                }
+            }
+            if out.len() < MAX_TREE_PROCS && parent.pgid > 1 && parent.pgid == parent.pid {
+                for m in self.group(parent.pgid) {
+                    if m.start_us >= parent.start_us && seen.insert(m.pid) {
+                        out.push(m);
+                        if out.len() >= MAX_TREE_PROCS {
+                            break;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        out.sort_by_key(|p| p.pid);
+        out
+    }
 }
+
+/// Cap on the number of processes walked in one descendant tree.
+pub const MAX_TREE_PROCS: usize = 512;
 
 /// A Claude Code process: its executable lives under `.../claude/versions/`
 /// or it runs as `claude` (`claude.exe` on Windows, where the program name
@@ -193,17 +244,25 @@ pub fn holders(_snap: &Snapshot, path: &str) -> Vec<(i32, bool)> {
 const HOLDER_FILES: usize = 2000;
 
 /// Processes that hold a file under the folder `dir` open, and whether for
-/// writing: each file is asked for its holders, up to `HOLDER_FILES` files.
+/// writing: each file is asked for its holders, up to `HOLDER_FILES` files
+/// and a short time cap so `list`/`stale` stay bounded.
 #[cfg(windows)]
 pub fn holders_under(_snap: &Snapshot, dir: &str) -> Vec<(i32, bool)> {
     let mut v = Vec::new();
     let mut todo = vec![std::path::PathBuf::from(dir)];
     let mut seen = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
     while let Some(d) = todo.pop() {
+        if std::time::Instant::now() >= deadline {
+            return v;
+        }
         let Ok(rd) = std::fs::read_dir(&d) else {
             continue;
         };
         for e in rd.flatten() {
+            if std::time::Instant::now() >= deadline {
+                return v;
+            }
             let Ok(t) = e.file_type() else { continue };
             if t.is_dir() {
                 todo.push(e.path());
@@ -361,5 +420,37 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn descendants_walks_children_grandchildren_and_subgroups() {
+        let p = |pid: i32, ppid: i32, pgid: i32, start_us: u64| ProcInfo {
+            pid,
+            ppid,
+            pgid,
+            uid: 7,
+            start_us,
+            start_id: start_us,
+            comm: format!("p{pid}"),
+            zombie: false,
+            stopped: false,
+        };
+        let snap = Snapshot {
+            procs: [
+                (100, p(100, 1, 100, 1_000)),
+                (200, p(200, 100, 200, 2_000)),
+                (300, p(300, 200, 300, 3_000)),
+                (400, p(400, 300, 300, 4_000)),
+                (250, p(250, 1, 200, 2_500)),
+                (500, p(500, 100, 500, 500)),
+                (900, p(900, 1, 900, 5_000)),
+            ]
+            .into_iter()
+            .collect(),
+            uid: 7,
+        };
+        let seed = [snap.procs.get(&100).unwrap()];
+        let pids: Vec<i32> = snap.descendants(&seed).iter().map(|x| x.pid).collect();
+        assert_eq!(pids, vec![100, 200, 250, 300, 400]);
     }
 }

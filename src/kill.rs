@@ -124,7 +124,7 @@ pub fn kill(st: &Store, req: &Request) -> Result<Report, String> {
     if let Some(leader) = members.iter().find(|p| p.pid == g.pgid) {
         let rec = g.members.iter().find(|m| m.pid == leader.pid);
         if let Some(rec) = rec {
-            if rec.start_us != leader.start_us {
+            if !rec.matches(leader) {
                 return refuse(
                     req.id,
                     format!(
@@ -200,11 +200,27 @@ pub fn kill(st: &Store, req: &Request) -> Result<Report, String> {
         members
             .iter()
             .filter(|p| pids.contains(&p.pid))
-            .filter(|p| sys::info(p.pid).is_some_and(|q| q.start_us == p.start_us && !q.zombie))
+            .filter(|p| sys::info(p.pid).is_some_and(|q| q.identity() == p.identity() && !q.zombie))
             .map(|p| p.pid)
             .collect()
     };
-    let _ = sys::signal_group(g.pgid, sys::SIGTERM);
+    let signal_tree = |sig: i32| {
+        let _ = sys::signal_group(g.pgid, sig);
+        let mut sub_pgids = Vec::new();
+        for p in &members {
+            if p.pgid != g.pgid && p.pgid > 1 {
+                if p.pid == p.pgid && !sub_pgids.contains(&p.pgid) {
+                    sub_pgids.push(p.pgid);
+                } else {
+                    let _ = sys::signal(p.pid, sig);
+                }
+            }
+        }
+        for pgid in sub_pgids {
+            let _ = sys::signal_group(pgid, sig);
+        }
+    };
+    signal_tree(sys::SIGTERM);
     let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let mut left = still(&pids);
     while !left.is_empty() && std::time::Instant::now() < deadline {
@@ -212,7 +228,7 @@ pub fn kill(st: &Store, req: &Request) -> Result<Report, String> {
         left = still(&left);
     }
     if !left.is_empty() {
-        let _ = sys::signal_group(g.pgid, sys::SIGKILL);
+        signal_tree(sys::SIGKILL);
         for p in &left {
             let _ = sys::signal(*p, sys::SIGKILL);
         }

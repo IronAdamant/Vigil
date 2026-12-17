@@ -135,6 +135,63 @@ fn main() {
                 .creation_flags(DETACHED_PROCESS)
                 .status();
         }
+        // Q5 shape: parent waits silently while a child in its own group
+        // redirects output to a separate log file and starts a busy grandchild.
+        "tree" => {
+            let log_path = std::env::args()
+                .nth(2)
+                .unwrap_or_else(|| "step1.log".into());
+            let mode = std::env::args().nth(3).unwrap_or_else(|| "light".into());
+            println!("step 1 starting");
+            let _ = std::io::stdout().flush();
+            let log = std::fs::File::create(&log_path).unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.args(["tree-child", &log_path, &mode])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(log.try_clone().unwrap()))
+                .stderr(std::process::Stdio::from(log));
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let _ = cmd.status();
+        }
+        "tree-child" => {
+            let log_path = std::env::args()
+                .nth(2)
+                .unwrap_or_else(|| "step1.log".into());
+            let mode = std::env::args().nth(3).unwrap_or_else(|| "light".into());
+            let log = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&log_path)
+                .unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.arg(&mode)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(log.try_clone().unwrap()))
+                .stderr(std::process::Stdio::from(log));
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const DETACHED_PROCESS: u32 = 0x0000_0008;
+                cmd.creation_flags(DETACHED_PROCESS);
+            }
+            let _ = cmd.status();
+        }
+        // Writes slowly to stdout (its own redirected log), low CPU, ends after 60s.
+        "logwriter" => {
+            let end = Instant::now() + Duration::from_secs(60);
+            let mut i = 0u64;
+            while Instant::now() < end {
+                i += 1;
+                println!("compiling unit {i}");
+                let _ = std::io::stdout().flush();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
         // Holds on and says so once.
         _ => {
             println!("holding on");

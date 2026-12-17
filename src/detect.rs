@@ -197,8 +197,13 @@ pub fn session_alive(st: &Store, id: &str, now: u64) -> bool {
         return false;
     }
     if s.claude_pid > 0 {
-        let same = sys::info(s.claude_pid)
-            .is_some_and(|p| s.claude_start_us == 0 || p.start_us == s.claude_start_us);
+        let same = sys::info(s.claude_pid).is_some_and(|p| {
+            if s.claude_start_id != 0 && p.start_id != 0 {
+                p.start_id == s.claude_start_id
+            } else {
+                s.claude_start_us == 0 || p.start_us == s.claude_start_us
+            }
+        });
         if !same {
             s.ended = now;
             let _ = s.save(st);
@@ -550,10 +555,14 @@ fn dir_state(dir: &Path, pattern: &str) -> Option<DirState> {
     let mut bytes = 0u64;
     let mut todo = vec![dir.to_path_buf()];
     let mut seen = 0usize;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
     while let Some(d) = todo.pop() {
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
         for e in std::fs::read_dir(&d).ok()?.flatten() {
             seen += 1;
-            if seen > DIR_ENTRIES {
+            if seen > DIR_ENTRIES || std::time::Instant::now() >= deadline {
                 return None;
             }
             let Ok(m) = e.metadata() else { continue };
@@ -585,14 +594,32 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         .and_then(|s| Session::load(st, s))
         .map(|s| s.project);
     let all = Group::all(st);
-    for g in all.iter().cloned() {
+    let mut live_groups: Vec<Group> = Vec::new();
+    let mut acts = std::collections::HashMap::new();
+    for g in all {
         let a = Activity::load(st, &g.id);
         if g.kind == "monitor" {
-            // A Monitor is a waiter: judged on what it waits for, until its
-            // deadline or its notification.
             let done = !g.finished.is_empty() || (g.expires > 0 && now >= g.expires);
+            if !done {
+                acts.insert(g.id.clone(), a);
+                live_groups.push(g);
+            }
+        } else if a.gone_at == 0 {
+            acts.insert(g.id.clone(), a);
+            live_groups.push(g);
+        }
+    }
+    let mut net_probes = 0usize;
+    for g in live_groups.iter().cloned() {
+        let a = acts.get(&g.id).cloned().unwrap_or_default();
+        if g.kind == "monitor" {
+            // A Monitor is a waiter: judged on what it waits for, until its
+            // deadline, its notification, or its session/agent ending.
             let ours = scope.session.as_ref().is_none_or(|s| *s == g.session);
-            if done || !ours {
+            let owner_ended = !g.agent.is_empty()
+                && g.agent != "main"
+                && Waiter::load(st, &g.session, &g.agent).ended_at > 0;
+            if !ours || owner_ended || !session_alive(st, &g.session, now) {
                 continue;
             }
             if let Some(snap) = snap {
@@ -606,7 +633,7 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
                         };
                         out.push(Finding {
                             kind: Kind::CannotArrive,
-                            activity: Activity::load(st, &g.id),
+                            activity: a,
                             decision: Decision::load(st, &g.id),
                             waiters: vec![format!("{owner} (through this Monitor)")],
                             reason: why,
@@ -639,12 +666,16 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         // an open connection are measured only here, when it would be
         // reported (adversarial run, 6 Dec: a slow download read idle).
         let mut a = a;
-        if ours
-            && a.idle_samples > 0
-            && (busy_relative(st, &g, &a)
-                || (snap.is_some() && activity::network_active(st, &mut a, now)))
-        {
-            continue;
+        if ours && a.idle_samples > 0 {
+            if busy_relative(st, &g, &a) {
+                continue;
+            }
+            if snap.is_some() && !a.conns.is_empty() && net_probes < 3 {
+                net_probes += 1;
+                if activity::network_active(st, &mut a, now) {
+                    continue;
+                }
+            }
         }
         // The task has ended: Claude Code's exit line closes its output, or
         // its notification came. Nobody waits on it any more; what it
@@ -693,7 +724,7 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
 
         // A wait beside its owner's other live task, or a remote watcher
         // inside its limit: busy, whatever its own signals say.
-        if ended.is_none() && held_busy(st, &all, &g, now).is_some() {
+        if ended.is_none() && held_busy(st, &live_groups, &g, now).is_some() {
             continue;
         }
         // The waiting group's own command cannot complete.
@@ -806,7 +837,7 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
             }
         }
     }
-    out.extend(crate::poll::findings(st, scope));
+    out.extend(crate::poll::findings(st, scope, now));
     out.sort_by_key(|f| (f.kind as u8, f.group.registered));
     out
 }
@@ -847,10 +878,32 @@ pub fn short(id: &str) -> &str {
 
 /// Sample every group still running. Returns the snapshot used.
 pub fn sample_all(st: &Store, now: u64) -> std::io::Result<Snapshot> {
+    sample_scoped(st, None, now)
+}
+
+/// Sample live groups in `session` (or all sessions when `None`), skipping
+/// groups already marked gone so dead `pgid == 0` records never trigger
+/// repeated full-table output lookups.
+pub fn sample_scoped(st: &Store, session: Option<&str>, now: u64) -> std::io::Result<Snapshot> {
     let snap = Snapshot::take()?;
+    let current_project = session
+        .and_then(|s| Session::load(st, s))
+        .map(|s| s.project)
+        .filter(|p| !p.is_empty());
     for mut g in Group::all(st) {
         if g.kind == "monitor" {
             continue;
+        }
+        if Activity::load(st, &g.id).gone_at > 0 {
+            continue;
+        }
+        if let Some(sid) = session {
+            if g.session != sid {
+                let same_project = current_project.as_deref() == Some(g.project.as_str());
+                if !same_project || session_alive(st, &g.session, now) {
+                    continue;
+                }
+            }
         }
         if g.pgid == 0 {
             if activity::resolve(&mut g, &snap) {
@@ -859,7 +912,7 @@ pub fn sample_all(st: &Store, now: u64) -> std::io::Result<Snapshot> {
                 unresolved(st, &g, now);
                 continue;
             }
-        } else if Activity::load(st, &g.id).gone_at == 0 && activity::resolve_again(&mut g, &snap) {
+        } else if activity::resolve_again(&mut g, &snap) {
             let _ = g.save(st);
         }
         activity::sample(st, &g, &snap, now);
@@ -884,9 +937,9 @@ fn unresolved(st: &Store, g: &Group, now: u64) {
     }
 }
 
-/// Whether `pid` with `start_us` is still the same process.
-pub fn same_process(pid: i32, start_us: u64) -> bool {
-    sys::info(pid).is_some_and(|p| p.start_us == start_us)
+/// Whether `pid` with `start` (identity token or `start_us`) is still the same process.
+pub fn same_process(pid: i32, start: u64) -> bool {
+    sys::info(pid).is_some_and(|p| p.identity() == start || p.start_us == start)
 }
 
 #[cfg(test)]

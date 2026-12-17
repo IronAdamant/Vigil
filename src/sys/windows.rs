@@ -574,6 +574,7 @@ pub fn info(pid: i32) -> Option<ProcInfo> {
         pgid: r.pgid,
         uid: r.uid,
         start_us: r.start_us,
+        start_id: r.start_us,
         comm: r.comm.clone(),
         zombie: r.threads == 0,
         stopped: r.stopped,
@@ -841,14 +842,20 @@ pub fn env_var(pid: i32, name: &str) -> Option<String> {
             break; // the empty string ends the block
         }
         let e = String::from_utf16_lossy(entry);
-        // A leading `=` belongs to the name (`=C:=C:\x`).
-        if let Some(eq) = e[1.min(e.len())..].find('=').map(|i| i + 1) {
-            if e[..eq].eq_ignore_ascii_case(name) {
-                return Some(e[eq + 1..].to_string());
-            }
+        if let Some(val) = match_env_entry(&e, name) {
+            return Some(val);
         }
     }
     None
+}
+
+/// Match one `NAME=VALUE` environment block entry without case (a leading `=`
+/// belongs to the name, as in `=C:=C:\x`). Safe on non-ASCII variable names.
+pub fn match_env_entry(e: &str, name: &str) -> Option<String> {
+    let start = usize::from(e.starts_with('='));
+    let rel = e[start..].find('=')?;
+    let eq = start + rel;
+    (eq > 0 && e[..eq].eq_ignore_ascii_case(name)).then(|| e[eq + 1..].to_string())
 }
 
 /// Handles of other processes on which a query did not come back: never
@@ -1019,6 +1026,21 @@ fn look(p: &Proc, pid: i32, value: usize) -> Option<(Seen, u32)> {
         // SAFETY: dup is ours.
         unsafe { CloseHandle(dup) };
         return Some((Seen::Other, access));
+    }
+    // Check file type directly before spawning a thread: pipes and console/char
+    // handles never need GetFinalPathNameByHandleW and must not pay a thread
+    // spawn or 300 ms wait.
+    // SAFETY: dup is a live handle of this process.
+    match unsafe { GetFileType(dup) } {
+        FILE_TYPE_PIPE => {
+            unsafe { CloseHandle(dup) };
+            return Some((Seen::Pipe, access));
+        }
+        FILE_TYPE_DISK => {}
+        _ => {
+            unsafe { CloseHandle(dup) };
+            return Some((Seen::Other, access));
+        }
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
@@ -1249,11 +1271,15 @@ fn handle_table(p: &Proc) -> Option<Vec<(usize, u32, u32)>> {
     None
 }
 
-/// Processes that hold the file at `path` open, and whether for writing.
-/// Windows keeps the list of pids per file; the rights come from each
-/// holder's handle table. Our own handle is left out. Empty when the file
-/// does not exist or cannot be opened.
-pub fn file_holders(path: &str) -> Vec<(i32, bool)> {
+/// Pids (other than ours) that hold the file at `path` open, in one kernel query.
+pub fn file_holder_pids(path: &str) -> Vec<i32> {
+    let Some((_, pids)) = open_file_holders(path) else {
+        return Vec::new();
+    };
+    pids
+}
+
+fn open_file_holders(path: &str) -> Option<(OwnFile, Vec<i32>)> {
     let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     // SAFETY: wide is NUL-terminated; no security attributes or template.
     let h = unsafe {
@@ -1268,7 +1294,7 @@ pub fn file_holders(path: &str) -> Vec<(i32, bool)> {
         )
     };
     if h == INVALID_HANDLE || h == 0 {
-        return Vec::new();
+        return None;
     }
     let file = OwnFile(h);
     let mut buf = vec![0u8; 16 * 1024];
@@ -1284,7 +1310,7 @@ pub fn file_holders(path: &str) -> Vec<(i32, bool)> {
         )
     };
     if st < 0 {
-        return Vec::new();
+        return None;
     }
     let me = std::process::id() as i32;
     let n = rd_u32(&buf, 0) as usize;
@@ -1294,9 +1320,21 @@ pub fn file_holders(path: &str) -> Vec<(i32, bool)> {
         .map(|o| rd_u64(&buf, o) as i32)
         .filter(|p| *p != me)
         .collect();
+    Some((file, pids))
+}
+
+/// Processes that hold the file at `path` open, and whether for writing.
+/// Windows keeps the list of pids per file; the rights come from each
+/// holder's handle table. Our own handle is left out. Empty when the file
+/// does not exist or cannot be opened.
+pub fn file_holders(path: &str) -> Vec<(i32, bool)> {
+    let Some((file, pids)) = open_file_holders(path) else {
+        return Vec::new();
+    };
     if pids.is_empty() {
         return Vec::new();
     }
+    let me = std::process::id() as i32;
     let Seen::Disk { id: want, .. } = inspect(file.0) else {
         return pids.into_iter().map(|p| (p, false)).collect();
     };
@@ -1307,11 +1345,18 @@ pub fn file_holders(path: &str) -> Vec<(i32, bool)> {
         .and_then(handle_table)
         .and_then(|t| t.into_iter().find(|(v, _, _)| *v == file.0 as usize))
         .map(|(_, _, ty)| ty);
+    let deadline = Instant::now() + Duration::from_millis(500);
     pids.into_iter()
         .map(|pid| {
+            if Instant::now() >= deadline {
+                return (pid, true);
+            }
             let write = (|| {
                 let p = Proc::open(pid, PROCESS_QUERY_INFORMATION | PROCESS_DUP_HANDLE)?;
-                for (value, access, ty) in handle_table(&p)? {
+                for (value, access, ty) in handle_table(&p)?.into_iter().take(512) {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
                     if !writes(access) || file_type.is_some_and(|f| f != ty) {
                         continue;
                     }

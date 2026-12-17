@@ -56,13 +56,13 @@ Recorded at registration and checked immediately before any signal:
 
 Sampled **every 30 s** per watched group, and on exit wake-ups (kqueue `NOTE_EXIT` / `pidfd` / job object). No tight loops; no process start per sample.
 
-A group is **active** in a sample window if any of:
+A group is **active** in a sample window if any of the signals below moves across the group **and every live descendant process under it** (the whole process tree and any sub-groups descendants lead, including grandchildren in other consoles or process groups that redirect output to their own files; capped at 512 processes):
 
 | Signal | Active when |
 |---|---|
-| Output | a regular file at fd 1 or 2 of any member grew |
-| CPU | user+system time of the group, reaped children included, is **≥ 1 % of one core** over the window |
-| Files | disk bytes read or written (macOS `proc_pid_rusage`, Linux `/proc/<pid>/io`, Windows `GetProcessIoCounters`) grew |
+| Output | a regular file at fd 1 or 2 of any member or descendant (or, on Unix, any regular file held open for writing by any member or descendant) grew |
+| CPU | user+system time summed over the group and its entire descendant tree, reaped children included where the OS counts them, is **>= 1 % of one core** over the window |
+| Files | disk/I/O bytes read or written summed over the group and its entire descendant tree (macOS `proc_pid_rusage`, Linux `/proc/<pid>/io`, Windows `GetProcessIoCounters`) grew |
 | Network | a new connection, or bytes moved on an existing one. A listening socket with no client is not activity |
 
 The **idle clock** is the time since the last active window. Any activity resets it. While a group is active Vigil says **nothing**.
@@ -103,14 +103,14 @@ vigil: <task id> "<purpose>" (<class>, owner <agent>, session <short id>)
   waiting:   <agent> since <time> (<how: stopped with it running | inside "until grep 'INGEST DONE' logs/ingest.log">)
   cannot arrive: <reason, if so>
   last output: <up to 5 lines>
-  decide:    vigil expect <id> <duration> | vigil keep <id> | vigil kill <id> [--respawn-hint]
+  decide:    vigil expect <id> <duration> (expect <duration>: the run's whole length, from its start; +<duration> from now) | vigil keep <id> | vigil snooze <id> <duration> | vigil kill <id>
 ```
 
 ## 6. Decisions the agent gives
 
 Through the CLI (`vigil <verb>`) or the MCP tools (section 11); each is recorded with time and agent:
 
-- `expect <id> <duration>`: how long it should take. Vigil asks again only if it is idle past that.
+- `expect <id> [+]duration`: how long it should take in all from its start, or `+<duration>` (e.g. `+12m`) for time from now. The answer states the new deadline as a UTC clock time. Vigil asks again only if it is idle past that.
 - `keep <id> [--until <time>]`: leave it; no automatic step touches it. Shown in `vigil list` as kept.
 - `kill <id>`: section 7.
 - `snooze <id> <duration>`: ask again later.
@@ -205,7 +205,7 @@ Outside any repository (Mem-Harness rule): `$XDG_STATE_HOME/vigil` or `~/.local/
 
 ## 14. Platform layer
 
-One small OS module (the `mh-sys` idea), std only, no crates. macOS and 64-bit Windows are supported. Linux is not, and is left to forks (maintainer, 8 Dec: too many distributions to support from one place); its column below is where a fork would start, not a plan.
+One small OS module, std only, no crates. macOS, Linux (`/proc` and `pidfd`) and 64-bit Windows are supported. On Linux, process identity uses `/proc/sys/kernel/random/boot_id` combined with `/proc/<pid>/stat` field 22 (`starttime`, monotonic ticks since boot) so wall-clock steps (`btime` shifts in `/proc/stat`) never invalidate a live session or group; `start_us` remains a Unix timestamp for age and timer display.
 
 | Need | macOS | Linux | Windows |
 |---|---|---|---|
@@ -377,3 +377,12 @@ From a two-day run of nine-agent waves, 10 and 11 December 2026 (sections 4, 5, 
 - **A task whose shell exited is not waited on** (sections 4 and 5). Seen live on Windows on 11 December: a sub-agent's task whose output already ended with Claude Code's `[exited with code 0]` was brought to the lead as waited on and idle, 1m27s after it exited, and its group was found gone half a minute later. Two changes. The line Claude Code adds to the end of a task's output when its shell exits now ends the task as a notification does (a sub-agent's notifications never reach the hooks): no cannot-arrive, waited-on or past-expected finding, only a leftover review if something it started still runs, saying how the shell exited; `vigil list` adds `shell exited <code>` to the state. And a process older than every recorded member of a group is not its member unless it was recorded: the record showed no CPU or bytes at all for what was still counted alive, and on Windows, once a task's shell has exited, an older console whose creator once had the same pid can take the group number (the number is a pid, and pids are reused). That second cause is an inference from the record, not reproduced.
 - **A sub-agent is held only for shells that will not wake it** (section 12; replaces the reason of the 9 December hold). In Claude Code 2.1.x a sub-agent that ends its turn while a background task of its own runs is resumed by that task's notification: seen all through 10 and 11 December, agents started one `gh pr checks --watch` in the background, ended their turn and were resumed when it exited. The hold told such an agent "nothing will wake you" and to wait with one blocking call, which cost every agent that waited the right way one more turn and contradicted the polling text. Now the SubagentStop hook does not hold for a shell listed `running` in the stop's `background_tasks` (by its task id) that Vigil does not judge idle (as a waited-on group is judged) or unable to complete. It holds once, as before, for a shell the agent started that is not listed as running (a detached leftover, or what a task whose shell exited left behind: its end wakes nobody) and for a listed one that is idle or cannot complete (it may never end). The text names each with which of the two it is, and says: `vigil kill` one no longer needed, `vigil keep` one that must outlive the agent (and say so in the report), `vigil expect` one that is only slow; to have the result of one kept running, start one wait in the background that ends when it does, then end the turn; not a loop of short waits. The hook samples the shells it judges, as the Stop hook's check-in does. The input has no field that tells a listed task's owner; the task id matched against Vigil's own record of who started it is the signal, as in the Stop hook's waiting record.
 - **The macOS dead-producer scenario on a loaded runner** (section 15). It failed on main once: the wait's own poll loop read as active on disk in the sample that reported it. The scenario now waits for a sample in which the wait reads idle, as its Windows form already did; what it asserts is unchanged. The floors were not changed.
+
+From a field report and code review, 17 December 2026 (sections 3, 4, 5, 6, 11, 12, 13 and 14):
+
+- **Process-tree sensor** (section 4). Before a task is called idle, CPU, I/O, and open output/writable files are summed over the group and its entire live descendant tree (children, grandchildren, and sub-groups they lead, capped at 512 processes). Scripts that redirect each step to its own log file while a child spawns a busy grandchild (such as `bash -> cargo -> rustc`) stay busy directly without waiting for a rescan. On Windows, `GetFileType` short-circuits pipes and non-disk handles before spawning an inspection thread, keeping per-process sampling fast without walking every handle. `vigil kill` also signals descendant sub-groups.
+- **`expect` whole-length prompt, `+<duration>`, and clock deadline** (sections 5 and 6). The check-in's `decide:` line now states `expect <duration>: the run's whole length, from its start; +<duration> from now`. Passing `+<duration>` (e.g. `vigil expect <id> +12m`) sets the expectation to that long from now, and the answer prints the new deadline as a UTC clock time (and warns if a plain duration is already past).
+- **Fast, bounded `list` and `stale`; dead findings; `idle_secs` duration** (sections 5, 11 and 13). `sample_scoped` skips already-gone records before attempting output resolution (previously dead `pgid == 0` groups triggered repeated full-table handle lookups on every `list`/`stale`), Windows output resolution uses `NtQueryInformationFile` holder pids directly, and `scan_in`, `dir_state`, `holders_under`, `file_holders`, and macOS `network_active` probes are time- and count-bounded. Polling findings die with their sub-agent (`SubagentStop` / completion notification), with their session (`SessionEnd` / dead host pid), and once the polling window expires; `list` and `stale` trigger throttled pruning of ended sessions. `Activity::idle_for` returns `0` when never sampled (`last_active == 0`), fixing `idle_secs` returning the Unix epoch clock on polling and unsampled monitor findings.
+- **UTF-8 safety and PowerShell wait fixes** (section 12). Fixed non-ASCII byte slicing panics in PowerShell `$env:` expansion and Windows environment block matching; added `<# ... #>` block-comment and `@'...'@`/`@"..."@` here-string handling; fixed `Start-Sleep -Milli` prefix abbreviations, `do { ... } until` requiring a sleep or file-wait condition, and recognition of `Receive-Job -Wait` and `[Threading.Thread]::Sleep(...)`.
+- **Linux support and wall-clock-safe identity** (sections 3 and 14). Aligned section 14 with the `/proc` + `pidfd` Linux backend and keyed Linux process identity on `boot_id` + monotonic `/proc/<pid>/stat` field 22 (`starttime`) so wall-clock steps do not mark live sessions ended.
+- **Antigravity (AGY) host fixes** (sections 10 and 12). `normalize_agy` now reads background task ids and log paths from AGY tool responses (structured or text) and `IsDaemon: true` calls so background commands are registered; PowerShell's prefix call operator `&` is no longer read as a POSIX background detach; nudges and watcher reminders use host-neutral wording ("in the background") instead of naming `run_in_background`.

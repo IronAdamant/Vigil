@@ -29,8 +29,9 @@ pub fn default_by() -> String {
     }
 }
 
-fn sample(st: &Store, now: u64) -> Result<Snapshot, String> {
-    detect::sample_all(st, now).map_err(|e| format!("vigil: cannot read processes: {e}"))
+fn sample(st: &Store, session: Option<&str>, now: u64) -> Result<Snapshot, String> {
+    detect::sample_scoped(st, session, now)
+        .map_err(|e| format!("vigil: cannot read processes: {e}"))
 }
 
 fn owner(g: &Group) -> String {
@@ -174,14 +175,24 @@ pub fn old_build_notes(snap: &Snapshot) -> Vec<String> {
 pub fn list(st: &Store, ended: Ended, session: Option<&str>) -> Result<Answer, String> {
     session_id(session)?;
     let now = store::now();
-    let snap = sample(st, now)?;
+    crate::watch::prune_if_due(st, now);
+    let snap = sample(st, session, now)?;
     let mut rows = Vec::new();
     let mut lines = Vec::new();
     let mut hidden = 0usize;
     let mut groups = Group::all(st);
     groups.sort_by_key(|g| g.registered);
-    for g in groups.iter().filter(|g| in_scope(g, session)) {
+    let mut acts = std::collections::HashMap::with_capacity(groups.len());
+    let mut live_groups = Vec::new();
+    for g in &groups {
         let a = Activity::load(st, &g.id);
+        if ended_at(g, &a, now).is_none() {
+            live_groups.push(g.clone());
+        }
+        acts.insert(g.id.clone(), a);
+    }
+    for g in groups.iter().filter(|g| in_scope(g, session)) {
+        let a = acts.get(&g.id).cloned().unwrap_or_default();
         let d = Decision::load(st, &g.id);
         if let Some(at) = ended_at(g, &a, now) {
             match ended {
@@ -193,7 +204,7 @@ pub fn list(st: &Store, ended: Ended, session: Option<&str>) -> Result<Answer, S
                 Ended::Within(_) => {}
             }
         }
-        let st_text = state(st, &groups, g, &a, &d, &snap, now);
+        let st_text = state(st, &live_groups, g, &a, &d, &snap, now);
         let waiters = detect::waiters_of(st, g);
         let age = now.saturating_sub(g.registered);
         let idle = if a.sampled_at == 0 || a.gone_at > 0 || g.kind == "monitor" {
@@ -361,7 +372,8 @@ fn idle_rest(st: &Store, session: Option<&str>, have: &[Finding], now: u64) -> V
 pub fn stale(st: &Store, session: Option<&str>) -> Result<Answer, String> {
     session_id(session)?;
     let now = store::now();
-    let snap = sample(st, now)?;
+    crate::watch::prune_if_due(st, now);
+    let snap = sample(st, session, now)?;
     let scope = Scope {
         session: session.map(str::to_string),
         include_told: true,
@@ -399,7 +411,7 @@ fn load(st: &Store, id: &str) -> Result<Group, String> {
 pub fn show(st: &Store, id: &str) -> Result<Answer, String> {
     let g = load(st, id)?;
     let now = store::now();
-    let snap = sample(st, now)?;
+    let snap = sample(st, Some(g.session.as_str()).filter(|s| !s.is_empty()), now)?;
     let scope = Scope {
         session: Some(g.session.clone()).filter(|s| !s.is_empty()),
         include_told: true,
@@ -464,30 +476,65 @@ fn done(id: &str, text: String) -> Answer {
     }
 }
 
-/// `vigil expect <id> <duration>`: how long it should take in all.
+/// `vigil expect <id> <duration>`: how long it should take in all (from its
+/// start), or `+<duration>` for that long from now.
 pub fn expect(st: &Store, id: &str, dur: &str, by: &str) -> Result<Answer, String> {
     let g = load(st, id)?;
-    let secs = duration(dur)?;
     let now = store::now();
+    let running = if g.registered > 0 {
+        now.saturating_sub(g.registered)
+    } else {
+        0
+    };
+    let (secs, deadline) = match dur.trim().strip_prefix('+') {
+        Some(rest) => {
+            let more = duration(rest)?;
+            (running.saturating_add(more), now.saturating_add(more))
+        }
+        None => {
+            let total = duration(dur)?;
+            let base = if g.registered > 0 { g.registered } else { now };
+            (total, base.saturating_add(total))
+        }
+    };
     let mut d = Decision::load(st, &g.id);
     d.expect_secs = secs;
     d.snooze_until = 0;
+    let clock = kill::utc(deadline);
     decided(
         st,
         &mut d,
         now,
-        format!("expect {} by {by}", fmt_duration(secs)),
+        format!("expect {} (deadline {clock}) by {by}", fmt_duration(secs)),
     )?;
-    let running = now.saturating_sub(g.registered);
-    Ok(done(
-        &g.id,
+    let text = if running >= secs {
         format!(
-            "vigil: {} expected to take {} (running {} so far); asked again only if it is idle past that.",
+            "vigil: {} expected to take {} in all (running {} so far; deadline {}, already reached; use +<duration> for time from now); asked again if it is idle past that.",
             g.id,
             fmt_duration(secs),
-            fmt_duration(running)
-        ),
-    ))
+            fmt_duration(running),
+            clock,
+        )
+    } else {
+        format!(
+            "vigil: {} expected to take {} in all (running {} so far; deadline {}); asked again only if it is idle past that.",
+            g.id,
+            fmt_duration(secs),
+            fmt_duration(running),
+            clock,
+        )
+    };
+    Ok(Answer {
+        json: Value::obj(vec![
+            ("id", Value::str(&g.id)),
+            ("done", Value::Bool(true)),
+            ("expect_secs", Value::uint(secs)),
+            ("deadline", Value::str(&clock)),
+            ("deadline_unix", Value::uint(deadline)),
+            ("text", Value::str(&text)),
+        ]),
+        text: text + "\n",
+    })
 }
 
 /// `vigil keep <id> [--until <duration>]`.

@@ -21,7 +21,7 @@ use crate::sys;
 pub const HOOK_CHECK_SECS: u64 = 60;
 
 /// The session start line when the agent starts the watcher by hand.
-pub const WATCH_LINE: &str = "Vigil watches the background processes of this session. When you start background work, also run `vigil watch --session {sid}` with run_in_background, once: it stays silent while things are busy or end cleanly, and finishes only with a check-in when something needs your decision (an idle process an agent waits on, a wait that cannot complete, a leftover). Decide, then start it again. While nothing needs you it keeps running, so do not wait for it to end.";
+pub const WATCH_LINE: &str = "Vigil watches the background processes of this session. When you start background work, also run `vigil watch --session {sid}` in the background, once: it stays silent while things are busy or end cleanly, and finishes only with a check-in when something needs your decision (an idle process an agent waits on, a wait that cannot complete, a leftover). Decide, then start it again. While nothing needs you it keeps running, so do not wait for it to end.";
 
 /// The session start line when the hook form starts the watcher.
 pub const HOOK_WATCH_LINE: &str = "Vigil watches the background processes of this session. Its watcher starts by itself (a hook) after your shell calls and when you stop, stays silent while things are busy or end cleanly, and wakes you with a check-in only when something needs your decision (an idle process an agent waits on, a wait that cannot complete, a leftover). Do not run `vigil watch` yourself.";
@@ -185,6 +185,91 @@ fn agy_cwd(v: &Value) -> String {
         .to_string()
 }
 
+/// Turn an AGY task id (which may look like `<conv-id>/task-56`) into a safe
+/// file stem for Vigil's store.
+fn sanitize_task_id(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .trim_end_matches(['.', ',', ';', ')', ']', '"'])
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    clean.trim_matches('.').to_string()
+}
+
+/// Extract a background task id and optional log path from an AGY tool response
+/// (structured object or plain-text output).
+fn agy_response_task(v: &Value, tc: &Value) -> (String, String) {
+    let resp = v
+        .get("toolResponse")
+        .or_else(|| v.get("toolResult"))
+        .or_else(|| v.get("response"))
+        .or_else(|| v.get("result"))
+        .or_else(|| tc.get("response"))
+        .or_else(|| tc.get("result"));
+    let Some(resp) = resp else {
+        return (String::new(), String::new());
+    };
+    let first_str = |keys: &[&str]| {
+        keys.iter()
+            .map(|k| s(resp, k))
+            .find(|v| !v.is_empty())
+            .unwrap_or_default()
+    };
+    let mut task = first_str(&[
+        "backgroundTaskId",
+        "taskId",
+        "TaskId",
+        "commandId",
+        "CommandId",
+    ]);
+    let mut path = first_str(&[
+        "backgroundOutputPath",
+        "outputPath",
+        "OutputPath",
+        "logPath",
+        "LogPath",
+    ]);
+    let text = resp
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| first_str(&["output", "text", "content", "stdout"]));
+    if !text.is_empty() {
+        let low = text.to_ascii_lowercase();
+        if task.is_empty() {
+            if let Some(at) = low.find("task id:") {
+                let after = text[at + "task id:".len()..].trim_start();
+                if let Some(tok) = after.split_whitespace().next() {
+                    task = tok.to_string();
+                }
+            }
+        }
+        if path.is_empty() {
+            if let Some(at) = text.find("file://") {
+                let uri = text[at + "file://".len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("");
+                let p = if cfg!(windows) {
+                    uri.strip_prefix('/').unwrap_or(uri).replace('/', "\\")
+                } else {
+                    uri.to_string()
+                };
+                if !p.is_empty() {
+                    path = p;
+                }
+            }
+        }
+    }
+    (sanitize_task_id(&task), path)
+}
+
 /// Normalize an AGY camelCase hook payload into the shape Vigil's hook handlers read.
 fn normalize_agy(v: &Value) -> Value {
     let mut fields: Vec<(String, Value)> = Vec::new();
@@ -209,6 +294,7 @@ fn normalize_agy(v: &Value) -> Value {
         if !tid.is_empty() {
             fields.push(("tool_use_id".into(), Value::str(&tid)));
         }
+        let mut is_bg = false;
         if let Some(args) = tc.get("args") {
             let mut input_fields = Vec::new();
             let cmd = {
@@ -234,9 +320,31 @@ fn normalize_agy(v: &Value) -> Value {
                 input_fields.push(("description".into(), Value::str(&desc)));
             }
             if store::b(args, "IsDaemon") || store::b(args, "run_in_background") {
+                is_bg = true;
                 input_fields.push(("run_in_background".into(), Value::Bool(true)));
             }
             fields.push(("tool_input".into(), Value::Object(input_fields)));
+        }
+        let (mut task_id, out_path) = agy_response_task(v, tc);
+        if task_id.is_empty() && is_bg {
+            let fallback = if !tid.is_empty() {
+                sanitize_task_id(&format!("agy-{tid}"))
+            } else {
+                String::new()
+            };
+            if store::safe_name(&fallback) {
+                task_id = fallback;
+            }
+        }
+        if !task_id.is_empty() || !out_path.is_empty() {
+            let mut resp_fields = Vec::new();
+            if !task_id.is_empty() {
+                resp_fields.push(("backgroundTaskId".into(), Value::str(&task_id)));
+            }
+            if !out_path.is_empty() {
+                resp_fields.push(("backgroundOutputPath".into(), Value::str(&out_path)));
+            }
+            fields.push(("tool_response".into(), Value::Object(resp_fields)));
         }
     }
     Value::Object(fields)
@@ -354,6 +462,7 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
                 ss.ended = now;
                 let _ = ss.save(st);
             }
+            crate::poll::clear_session(st, &sid);
             None
         }
         "pre-tool" => {
@@ -406,7 +515,16 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
                 }
             };
             if event != "stop" {
-                return subagent_hold(st, &v, &sid, &agent, now).map(block);
+                let held = subagent_hold(st, &v, &sid, &agent, now);
+                if held.is_none() && agent != "main" {
+                    let mut w = Waiter::load(st, &sid, &agent);
+                    if !w.waits() {
+                        w.ended_at = now;
+                        let _ = w.save(st);
+                        crate::poll::clear_agent(st, &sid, &agent);
+                    }
+                }
+                return held.map(block);
             }
             // The main agent is about to stop: what is due a decision is
             // said now, once, instead of waiting for someone to look.
@@ -461,13 +579,19 @@ fn handle(st: &Store, event: &str, stdin: &str) -> Option<String> {
             }
             let prompt = s(&v, "prompt");
             if let Some((task, status)) = notification(&prompt) {
-                if let Some(mut g) = store::safe_name(&task)
-                    .then(|| Group::load(st, &task))
-                    .flatten()
-                {
-                    g.finished = status;
-                    g.finished_at = now;
-                    let _ = g.save(st);
+                if store::safe_name(&task) {
+                    if let Some(mut g) = Group::load(st, &task) {
+                        g.finished = status;
+                        g.finished_at = now;
+                        let _ = g.save(st);
+                    } else if task != "main" {
+                        // A sub-agent completion notification: mark the agent
+                        // ended so any polling finding dies with it.
+                        let mut w = Waiter::load(st, &sid, &task);
+                        w.ended_at = now;
+                        let _ = w.save(st);
+                        crate::poll::clear_agent(st, &sid, &task);
+                    }
                 }
             }
             active(st, &sid, "main");
@@ -509,8 +633,9 @@ pub fn notification(prompt: &str) -> Option<(String, String)> {
 /// The agent is working again: it no longer waits.
 fn active(st: &Store, sid: &str, agent: &str) {
     let mut w = Waiter::load(st, sid, agent);
-    if w.stopped_at > 0 || !w.waiting_on.is_empty() || !w.subagents.is_empty() {
+    if w.stopped_at > 0 || w.ended_at > 0 || !w.waiting_on.is_empty() || !w.subagents.is_empty() {
         w.stopped_at = 0;
+        w.ended_at = 0;
         w.waiting_on.clear();
         w.subagents.clear();
         let _ = w.save(st);
@@ -551,6 +676,7 @@ fn ensure_session(st: &Store, sid: &str, cwd: &str, now: u64) -> Session {
         project: cwd.to_string(),
         claude_pid: c.as_ref().map(|p| p.pid).unwrap_or(0),
         claude_start_us: c.as_ref().map(|p| p.start_us).unwrap_or(0),
+        claude_start_id: c.as_ref().map(|p| p.identity()).unwrap_or(0),
         started: now,
         ..Session::default()
     };
@@ -570,6 +696,7 @@ fn session_start(st: &Store, sid: &str, cwd: &str, now: u64, agy: bool) -> Optio
     if let Some(c) = c {
         s.claude_pid = c.pid;
         s.claude_start_us = c.start_us;
+        s.claude_start_id = c.identity();
     }
     let _ = s.save(st);
     // Call records whose call never returned (it was cut off).
@@ -622,8 +749,13 @@ fn session_start(st: &Store, sid: &str, cwd: &str, now: u64, agy: bool) -> Optio
         let alive = a.alive.iter().any(|e| {
             let mut it = e.split(':');
             let pid: i32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-            let start: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
-            detect::same_process(pid, start)
+            let start_us: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+            let start_id: u64 = it
+                .nth(2)
+                .and_then(|x| x.parse().ok())
+                .filter(|&v| v != 0)
+                .unwrap_or(start_us);
+            detect::same_process(pid, start_id)
         });
         if alive {
             left.push(format!(
@@ -652,12 +784,12 @@ fn shell_tool(tool: &str) -> bool {
 /// The command leaves a child running that it does not wait for. PowerShell
 /// is not read as a shell language: there only `Start-Process` counts.
 fn detaches(tool: &str, cmd: &str) -> bool {
+    let ps_detach =
+        |c: &str| (c.contains("start-process") && !c.contains("-wait")) || c.contains("start-job");
     if tool == "PowerShell" {
-        let c = cmd.to_ascii_lowercase();
-        c.contains("start-process") && !c.contains("-wait")
+        ps_detach(&cmd.to_ascii_lowercase())
     } else if tool == "run_command" && cfg!(windows) {
-        let c = cmd.to_ascii_lowercase();
-        (c.contains("start-process") && !c.contains("-wait")) || shell::detaches(cmd)
+        ps_detach(&cmd.to_ascii_lowercase()) || shell::detaches(cmd)
     } else {
         shell::detaches(cmd)
     }
@@ -1141,13 +1273,7 @@ pub fn register_detached(
             registered: now,
             pgid,
             uid: snap.uid,
-            members: members
-                .iter()
-                .map(|p| Member {
-                    pid: p.pid,
-                    start_us: p.start_us,
-                })
-                .collect(),
+            members: members.iter().map(|p| Member::from_proc(p)).collect(),
             ..Group::default()
         };
         if g.save(st).is_ok() {
@@ -1252,7 +1378,7 @@ fn stopped(st: &Store, v: &Value, sid: &str, agent: &str, agent_type: &str, now:
 /// The hold's instructions, after the shells it names. One way to wait, the
 /// same as the polling nudge's (`poll.rs`): one wait in the background, then
 /// end the turn.
-pub const HOLD_TEXT: &str = "Decide each now: `vigil kill <id>` one you no longer need; `vigil keep <id>` one that must outlive you, and say so in your report; `vigil expect <id> <duration>` one that is only slow. To have the result of one you keep running, start one wait in the background (run_in_background) that ends when it does, then end your turn: you will be told when that wait ends. Do not wait in a loop of short waits.";
+pub const HOLD_TEXT: &str = "Decide each now: `vigil kill <id>` one you no longer need; `vigil keep <id>` one that must outlive you, and say so in your report; `vigil expect <id> <duration>` one that is only slow. To have the result of one you keep running, start one wait in the background that ends when it does, then end your turn: you will be told when that wait ends. Do not wait in a loop of short waits.";
 
 /// A sub-agent that stops while shells it started still run is held back
 /// once, for those that will not wake it or will never end (9 Dec: twice a
@@ -1410,10 +1536,11 @@ fn hook_checkin(
     };
     for mut g in groups {
         let Some(snap) = &snap else { break };
+        if crate::model::Activity::load(st, &g.id).gone_at > 0 {
+            continue;
+        }
         if (g.pgid == 0 && activity::resolve(&mut g, snap))
-            || (g.pgid != 0
-                && crate::model::Activity::load(st, &g.id).gone_at == 0
-                && activity::resolve_again(&mut g, snap))
+            || (g.pgid != 0 && activity::resolve_again(&mut g, snap))
         {
             let _ = g.save(st);
         }

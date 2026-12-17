@@ -1280,8 +1280,8 @@ fn list_all_shows_a_day_of_ended_groups() {
 }
 
 // The parent waits silently while its child does the work in a group of its
-// own (no console); the parent is busy by proxy once the scan has found the
-// child through the shared output file. (The macOS form uses `setsid`.)
+// own (no console): the process-tree sensor keeps the parent busy directly,
+// and an explicit `vigil scan` still attributes the child to the parent's owner.
 #[test]
 fn work_in_a_child_without_a_console_keeps_the_parent_busy() {
     let Some(mut e) = Env::new("proxy") else {
@@ -1289,19 +1289,15 @@ fn work_in_a_child_without_a_console_keeps_the_parent_busy() {
     };
     let c = e.task("tparent", &fx("proxy"));
     e.main_waits_on(&["tparent"]);
-    // The scan runs only once the parent would be reported, which on a
-    // loaded machine is later than six samples: the parent is never
-    // reported, and the child is found within the time allowed.
-    let mut list = String::new();
-    for i in 0..30 {
+    for _ in 0..6 {
         let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
         assert!(!out.contains("vigil: tparent"), "{out}");
-        list = e.vigil(&["list"]).1;
-        if i >= 5 && list.contains("detached") {
-            break;
-        }
         pause(1100);
     }
+    assert!(e.state_of("tparent").starts_with("busy"));
+    // Explicit scan still attributes the separate-group child to tparent's owner.
+    let _ = e.vigil(&["scan"]);
+    let list = e.vigil(&["list"]).1;
     assert!(list.contains("detached"), "child not found:\n{list}");
     // Only this scenario's groups: the scan also registers other sessions'
     // tasks on this machine, which a test must never touch.
@@ -1315,6 +1311,38 @@ fn work_in_a_child_without_a_console_keeps_the_parent_busy() {
             assert!(g.purpose.contains("a child of tparent"), "{g:?}");
         }
     }
+    reap(c);
+}
+
+// Q5: a bash script redirects each step to its own log file and starts a child
+// that starts a busy grandchild in a separate group. The task stays busy.
+#[test]
+fn q5_bash_script_grandchild_writing_own_log_is_busy() {
+    let Some(mut e) = Env::new("q5tree") else {
+        return;
+    };
+    let script_path = e.dir.join("run.sh");
+    let step_log = e
+        .dir
+        .join("step1.log")
+        .display()
+        .to_string()
+        .replace('\\', "/");
+    let stall_path = stall().display().to_string().replace('\\', "/");
+    std::fs::write(
+        &script_path,
+        format!(
+            "echo step1\n'{stall_path}' tree '{step_log}' light > '{step_log}' 2>&1\necho step2\n"
+        ),
+    )
+    .unwrap();
+    let c = e.task("tq5", "bash run.sh");
+    e.main_waits_on(&["tq5"]);
+    e.samples(5);
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(!out.contains("vigil: tq5"), "called idle:\n{out}");
+    assert!(e.state_of("tq5").starts_with("busy"));
+    let _ = e.vigil(&["kill", "tq5"]);
     reap(c);
 }
 

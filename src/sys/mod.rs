@@ -43,8 +43,12 @@ pub struct ProcInfo {
     pub pgid: i32,
     pub uid: u32,
     /// Start time, microseconds since the Unix epoch. With `pid` it is the
-    /// identity: a reused pid has a different start time.
+    /// identity on macOS and Windows.
     pub start_us: u64,
+    /// Stable process identity token across wall-clock steps: on Linux built
+    /// from `boot_id` and monotonic `/proc/<pid>/stat` field 22 (`starttime`);
+    /// on macOS and Windows equal to `start_us` (or 0 in synthetic structs).
+    pub start_id: u64,
     /// Short command name (at most 16 bytes on macOS).
     pub comm: String,
     /// True for a zombie: exited, not yet reaped by its parent.
@@ -52,6 +56,17 @@ pub struct ProcInfo {
     /// True for a stopped process (SIGSTOP, SIGTSTP, ctrl-Z): it runs again
     /// only after SIGCONT.
     pub stopped: bool,
+}
+
+impl ProcInfo {
+    /// Stable start token for identity comparisons (immune to wall-clock steps).
+    pub fn identity(&self) -> u64 {
+        if self.start_id != 0 {
+            self.start_id
+        } else {
+            self.start_us
+        }
+    }
 }
 
 /// Cumulative counters for one process.

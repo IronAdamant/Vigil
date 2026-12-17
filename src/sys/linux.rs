@@ -117,6 +117,17 @@ fn boot_time() -> u64 {
     })
 }
 
+fn boot_id() -> &'static str {
+    static BOOT_ID: OnceLock<String> = OnceLock::new();
+    BOOT_ID
+        .get_or_init(|| {
+            fs::read_to_string("/proc/sys/kernel/random/boot_id")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        })
+        .as_str()
+}
+
 /// This user's uid.
 pub fn my_uid() -> u32 {
     // SAFETY: getuid has no preconditions.
@@ -151,6 +162,7 @@ pub fn info(pid: i32) -> Option<ProcInfo> {
         pgid: st.pgid,
         uid,
         start_us: st.start_us(boot_time(), clk_tck()),
+        start_id: procfs::start_id(boot_id(), st.starttime),
         comm: st.comm.clone(),
         zombie: st.is_zombie(),
         stopped: st.is_stopped(),

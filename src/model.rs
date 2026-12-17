@@ -4,11 +4,39 @@
 use crate::json::Value;
 use crate::store::{self, b, i, opt_u, s, str_array, strs, u, Store};
 
-/// One process of a group, with the start time that makes it unique.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One process of a group, with the start identity that makes it unique.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Member {
     pub pid: i32,
     pub start_us: u64,
+    /// Stable start token when different from `start_us` (Linux `boot_id` +
+    /// monotonic `/proc/<pid>/stat` field 22, immune to wall-clock steps).
+    pub start_id: u64,
+}
+
+impl Member {
+    pub fn from_proc(p: &crate::sys::ProcInfo) -> Member {
+        Member {
+            pid: p.pid,
+            start_us: p.start_us,
+            start_id: if p.start_id != 0 && p.start_id != p.start_us {
+                p.start_id
+            } else {
+                0
+            },
+        }
+    }
+
+    pub fn matches(&self, p: &crate::sys::ProcInfo) -> bool {
+        if self.pid != p.pid {
+            return false;
+        }
+        if self.start_id != 0 && p.start_id != 0 {
+            self.start_id == p.start_id
+        } else {
+            self.start_us == p.start_us
+        }
+    }
 }
 
 /// A watched process group (`groups/<id>.json`).
@@ -53,10 +81,14 @@ impl Group {
             self.members
                 .iter()
                 .map(|m| {
-                    Value::obj(vec![
+                    let mut fields = vec![
                         ("pid", Value::int(m.pid as i64)),
                         ("start_us", Value::uint(m.start_us)),
-                    ])
+                    ];
+                    if m.start_id != 0 {
+                        fields.push(("start_id", Value::uint(m.start_id)));
+                    }
+                    Value::obj(fields)
                 })
                 .collect(),
         );
@@ -91,6 +123,7 @@ impl Group {
                     .map(|m| Member {
                         pid: i(m, "pid") as i32,
                         start_us: u(m, "start_us"),
+                        start_id: u(m, "start_id"),
                     })
                     .collect()
             })
@@ -303,9 +336,13 @@ impl Activity {
         )
     }
 
-    /// Seconds since the group was last active.
+    /// Seconds since the group was last active (0 when never sampled).
     pub fn idle_for(&self, now: u64) -> u64 {
-        now.saturating_sub(self.last_active)
+        if self.last_active == 0 {
+            0
+        } else {
+            now.saturating_sub(self.last_active)
+        }
     }
 }
 
@@ -326,6 +363,8 @@ pub struct Waiter {
     pub in_wait_id: String,
     pub in_wait_command: String,
     pub in_wait_since: u64,
+    /// Set when a sub-agent ended (not waiting on tasks to resume it); 0 when active.
+    pub ended_at: u64,
 }
 
 impl Waiter {
@@ -346,6 +385,7 @@ impl Waiter {
                 in_wait_id: s(&v, "in_wait_id"),
                 in_wait_command: s(&v, "in_wait_command"),
                 in_wait_since: u(&v, "in_wait_since"),
+                ended_at: u(&v, "ended_at"),
             })
             .unwrap_or_default();
         w.session = session.to_string();
@@ -370,6 +410,7 @@ impl Waiter {
                 ("in_wait_id", Value::str(&self.in_wait_id)),
                 ("in_wait_command", Value::str(&self.in_wait_command)),
                 ("in_wait_since", Value::uint(self.in_wait_since)),
+                ("ended_at", Value::uint(self.ended_at)),
             ]),
         )
     }
@@ -396,6 +437,7 @@ pub struct Session {
     pub project: String,
     pub claude_pid: i32,
     pub claude_start_us: u64,
+    pub claude_start_id: u64,
     pub started: u64,
     pub ended: u64,
     /// The one-line `vigil watch` nudge was given.
@@ -411,6 +453,7 @@ impl Session {
             project: s(&v, "project"),
             claude_pid: i(&v, "claude_pid") as i32,
             claude_start_us: u(&v, "claude_start_us"),
+            claude_start_id: u(&v, "claude_start_id"),
             started: u(&v, "started"),
             ended: u(&v, "ended"),
             nudged: b(&v, "nudged"),
@@ -427,6 +470,7 @@ impl Session {
                 ("project", Value::str(&self.project)),
                 ("claude_pid", Value::int(self.claude_pid as i64)),
                 ("claude_start_us", Value::uint(self.claude_start_us)),
+                ("claude_start_id", Value::uint(self.claude_start_id)),
                 ("started", Value::uint(self.started)),
                 ("ended", Value::uint(self.ended)),
                 ("nudged", Value::Bool(self.nudged)),
@@ -532,6 +576,7 @@ mod tests {
             members: vec![Member {
                 pid: 42,
                 start_us: 7,
+                start_id: 0,
             }],
             pgid: 42,
             ..Group::default()

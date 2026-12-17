@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased
+
+From a field report and code review:
+
+- **Process-tree sensor**: CPU, I/O, and open output/writable files are now
+  summed over every live descendant process under a watched group (children,
+  grandchildren, and sub-groups they lead, capped at 512 processes), so a
+  script that redirects each step to its own log while a grandchild compiles
+  stays busy instead of firing false idle check-ins. `vigil kill` also signals
+  descendant sub-groups. On Windows, `GetFileType` short-circuits pipes and
+  non-disk handles before spawning an inspection thread, keeping sampling fast.
+  Updated the separate-group child scenarios to assert direct busy state while
+  still checking explicit `vigil scan` attribution.
+- **`expect` clarity, `+<duration>`, and clock deadline**: the check-in
+  `decide:` line states that `expect <duration>` is the run's whole length from
+  its start and `+<duration>` is from now; `vigil expect <id> +12m` (and MCP
+  `vigil_expect`) adds 12 minutes from now; the answer prints the new deadline
+  as a UTC clock time (and adds `deadline`, `deadline_unix`, `expect_secs` to
+  the JSON answer).
+- **Fast bounded `list` and `stale`, dead findings, and `idle_secs`**:
+  - Skipped already-gone `pgid == 0` groups before resolution (fixing repeated
+    full-process-table handle scans that hung `vigil list` and timed out
+    `vigil_stale`), resolved Windows task outputs via kernel file-holder pids,
+    preloaded live activities once instead of O(N^2) disk reads, and added time
+    bounds to `scan_in`, `dir_state`, `holders_under`, `file_holders`, and
+    network probes.
+  - Polling and monitor findings now die when their sub-agent ends
+    (`SubagentStop` or completion notification), when their session ends
+    (`SessionEnd` or exited host process), or when the polling window expires.
+    `vigil list` and `vigil stale` run throttled pruning of old ended sessions.
+  - `Activity::idle_for` returns `0` when never sampled (`last_active == 0`),
+    fixing `idle_secs` returning the Unix epoch clock on polling findings.
+- **Non-ASCII byte-slicing fixes**: fixed panics on non-ASCII text in
+  PowerShell `$env:` variable expansion (`shell_ps.rs`) and Windows environment
+  entry matching (`sys/windows.rs`), and tightened drive-letter checking in
+  `paths.rs`.
+- **PowerShell wait and timer fixes**: handled unambiguous `Start-Sleep`
+  prefixes (`-Milli`, `-Mi`, `-Sec`), required a sleep or file-wait condition
+  for `do { ... } until` loops (so retry loops like `do { cargo test } until`
+  are not misread as waits), skipped `<# ... #>` block comments and
+  `@'...'@`/`@"..."@` here-strings, and recognised `Receive-Job -Wait` and
+  `[Threading.Thread]::Sleep(...)`.
+- **Linux identity and specification**: keyed Linux process identity on
+  `/proc/sys/kernel/random/boot_id` and monotonic `/proc/<pid>/stat` field 22
+  (`starttime`) so wall-clock steps (`btime` shifts) no longer mark live
+  sessions ended; updated `SPEC.md` section 14 to match the Linux backend.
+- **Antigravity (AGY) host fixes**: extracted background task ids and log paths
+  from AGY tool responses and `IsDaemon: true` calls so background commands are
+  registered; stopped treating PowerShell's prefix call operator `&` as a POSIX
+  detach; replaced Claude Code-specific `run_in_background` wording in nudges
+  and check-in reminders with host-neutral phrasing.
+
 ## 0.3.0 (2026-12-13)
 
 Section 2 evolution (Linux backend, PowerShell wait parser, AGY hook parity):

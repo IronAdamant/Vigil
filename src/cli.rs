@@ -20,10 +20,11 @@ Usage:
                           what needs a decision now, with evidence (changes nothing)
   vigil show ID [--json]  the full evidence block for one group
   vigil watch [--session ID] [--once]
-                          run with run_in_background: silent while busy or after a
+                          run in the background: silent while busy or after a
                           clean finish, exits only with a check-in when one is due
                           (default session: $CLAUDE_CODE_SESSION_ID)
-  vigil expect ID DURATION [--by WHO]   how long it should take in all
+  vigil expect ID [+]DURATION [--by WHO]
+                          how long it should take in all (from start), or +DURATION from now
   vigil keep ID [--until DURATION] [--by WHO]
                           leave it alone; nothing automatic touches it
   vigil snooze ID DURATION [--by WHO]   ask again later

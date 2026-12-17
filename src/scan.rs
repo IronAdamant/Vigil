@@ -29,12 +29,7 @@ pub struct Report {
 }
 
 fn members(ps: &[&ProcInfo]) -> Vec<Member> {
-    ps.iter()
-        .map(|p| Member {
-            pid: p.pid,
-            start_us: p.start_us,
-        })
-        .collect()
+    ps.iter().map(|p| Member::from_proc(p)).collect()
 }
 
 fn command_of(leader: Option<&ProcInfo>, ps: &[&ProcInfo]) -> (String, String) {
@@ -152,9 +147,13 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
         ps.sort_by_key(|p| p.pid);
     }
 
-    // 1. Task files.
+    // 1. Task files (time-bounded so `stale` never stalls on huge process tables).
+    let scan_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let mut missing_fields: BTreeSet<String> = BTreeSet::new();
     for (&pgid, ps) in &groups {
+        if std::time::Instant::now() >= scan_deadline {
+            break;
+        }
         if known.contains_key(&pgid) {
             continue;
         }

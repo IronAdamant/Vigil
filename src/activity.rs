@@ -52,7 +52,30 @@ pub fn min_window() -> u64 {
 
 /// Whether the process writes its output (fd 1 or 2) to `path`.
 fn writes_output(pid: i32, path: &str) -> bool {
-    sys::fds(pid).is_some_and(|fds| procs::outputs(&fds).iter().any(|(p, _, _)| p == path))
+    sys::fds(pid).is_some_and(|fds| {
+        procs::outputs(&fds)
+            .iter()
+            .any(|(p, _, _)| crate::paths::same(p, path))
+    })
+}
+
+/// Candidate processes that may write `path`: on Windows, ask the kernel for
+/// the pids holding `path` open (one call instead of inspecting every process's
+/// handles); elsewhere walk this user's processes.
+fn output_candidates<'a>(snap: &'a Snapshot, path: &str) -> Vec<&'a sys::ProcInfo> {
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    {
+        let pids = sys::file_holder_pids(&crate::paths::native(path));
+        pids.into_iter()
+            .filter_map(|pid| snap.procs.get(&pid))
+            .filter(|p| p.uid == snap.uid && !p.zombie)
+            .collect()
+    }
+    #[cfg(not(all(windows, target_pointer_width = "64")))]
+    {
+        let _ = path;
+        snap.mine().collect()
+    }
 }
 
 /// Find the group's process group: the recorded one, or (for a task) the
@@ -67,7 +90,7 @@ pub fn resolve(g: &mut Group, snap: &Snapshot) -> bool {
     if g.pgid > 0 || g.output.is_empty() {
         return false;
     }
-    for p in snap.mine() {
+    for p in output_candidates(snap, &g.output) {
         if writes_output(p.pid, &g.output) {
             let mut p = p;
             // At most a few steps up: a chain of parents is short.
@@ -90,10 +113,7 @@ pub fn resolve(g: &mut Group, snap: &Snapshot) -> bool {
             g.members = snap
                 .group(p.pgid)
                 .iter()
-                .map(|m| Member {
-                    pid: m.pid,
-                    start_us: m.start_us,
-                })
+                .map(|m| Member::from_proc(m))
                 .collect();
             if let Some(leader) = snap.procs.get(&p.pgid) {
                 if let Some(a) = sys::argv(leader.pid) {
@@ -134,16 +154,14 @@ pub fn resolve_again(g: &mut Group, snap: &Snapshot) -> bool {
 /// the same pid can take the number (11 Dec: a sub-agent's task that had
 /// exited with code 0 was reported as idle and waited on 1m27s later, its
 /// processes all ended). A group's own later children are younger than it.
-pub fn live_members<'a>(g: &Group, snap: &'a Snapshot) -> Vec<&'a sys::ProcInfo> {
+/// The live members of the group's own process group (without expanding
+/// descendants in other groups), identity-checked against pid reuse.
+fn live_group_members<'a>(g: &Group, snap: &'a Snapshot) -> Vec<&'a sys::ProcInfo> {
     if g.pgid <= 1 {
         return Vec::new();
     }
     let all = snap.group(g.pgid);
-    let recorded = |p: &sys::ProcInfo| {
-        g.members
-            .iter()
-            .any(|m| m.pid == p.pid && m.start_us == p.start_us)
-    };
+    let recorded = |p: &sys::ProcInfo| g.members.iter().any(|m| m.matches(p));
     let recorded_alive = all.iter().any(|p| recorded(p));
     if all.iter().any(|p| p.pid == g.pgid) {
         // A leader under the number: the same group only if a recorded
@@ -159,14 +177,29 @@ pub fn live_members<'a>(g: &Group, snap: &'a Snapshot) -> Vec<&'a sys::ProcInfo>
         .collect()
 }
 
-fn entry_parts(e: &str) -> Option<(i32, u64, u64, u64)> {
+/// The live members of the group AND its entire descendant process tree
+/// (including grandchildren that run in another console/process group and
+/// redirect output to their own files), identity-checked against pid reuse.
+pub fn live_members<'a>(g: &Group, snap: &'a Snapshot) -> Vec<&'a sys::ProcInfo> {
+    let seeds = live_group_members(g, snap);
+    if seeds.is_empty() {
+        return Vec::new();
+    }
+    snap.descendants(&seeds)
+}
+
+fn entry_parts(e: &str) -> Option<(i32, u64, u64, u64, u64)> {
     let mut it = e.split(':');
-    Some((
-        it.next()?.parse().ok()?,
-        it.next()?.parse().ok()?,
-        it.next()?.parse().ok()?,
-        it.next()?.parse().ok()?,
-    ))
+    let pid = it.next()?.parse().ok()?;
+    let start_us = it.next()?.parse().ok()?;
+    let cpu = it.next()?.parse().ok()?;
+    let disk = it.next()?.parse().ok()?;
+    let id = it
+        .next()
+        .and_then(|x| x.parse().ok())
+        .filter(|&v| v != 0)
+        .unwrap_or(start_us);
+    Some((pid, start_us, cpu, disk, id))
 }
 
 /// Take one sample of the group and update its activity record.
@@ -199,13 +232,16 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
     let mut listening = Vec::new();
     for p in &members {
         let use_ = sys::usage(p.pid).unwrap_or_default();
+        let pid_id = p.identity();
         let prev = a
             .alive
             .iter()
             .filter_map(|e| entry_parts(e))
-            .find(|(pid, start, _, _)| *pid == p.pid && *start == p.start_us);
+            .find(|(pid, start, _, _, id)| {
+                *pid == p.pid && (*id == pid_id || *start == p.start_us)
+            });
         match prev {
-            Some((_, _, c, d)) => {
+            Some((_, _, c, d, _)) => {
                 cpu_delta += use_.cpu_ns.saturating_sub(c);
                 disk_delta += use_.disk_bytes.saturating_sub(d);
             }
@@ -215,10 +251,17 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
             }
             None => {}
         }
-        alive.push(format!(
-            "{}:{}:{}:{}",
-            p.pid, p.start_us, use_.cpu_ns, use_.disk_bytes
-        ));
+        alive.push(if pid_id != p.start_us {
+            format!(
+                "{}:{}:{}:{}:{}",
+                p.pid, p.start_us, use_.cpu_ns, use_.disk_bytes, pid_id
+            )
+        } else {
+            format!(
+                "{}:{}:{}:{}",
+                p.pid, p.start_us, use_.cpu_ns, use_.disk_bytes
+            )
+        });
         if let Some(fds) = sys::fds(p.pid) {
             for o in procs::outputs(&fds) {
                 if !outputs.iter().any(|(q, _, _)| *q == o.0) {
@@ -302,7 +345,7 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
         let started = alive
             .iter()
             .filter_map(|e| entry_parts(e))
-            .map(|(_, s, _, _)| s / 1_000_000)
+            .map(|(_, s, _, _, _)| s / 1_000_000)
             .max()
             .unwrap_or(0);
         let written_at = outputs
@@ -377,12 +420,12 @@ pub fn sample(st: &Store, g: &Group, snap: &Snapshot, now: u64) -> Activity {
     a.cpu_ns = alive
         .iter()
         .filter_map(|e| entry_parts(e))
-        .map(|(_, _, c, _)| c)
+        .map(|(_, _, c, _, _)| c)
         .sum();
     a.disk_bytes = alive
         .iter()
         .filter_map(|e| entry_parts(e))
-        .map(|(_, _, _, d)| d)
+        .map(|(_, _, _, d, _)| d)
         .sum();
     a.alive = alive;
     a.output_unlinked = outputs.iter().any(|(_, _, u)| *u);
@@ -538,15 +581,15 @@ fn lock_busy(before: &[String], now: &[String], window: u64, first_notice: bool)
     }
     let (mut cpu, mut io) = (0u64, 0u64);
     for e in now {
-        let Some((pid, start, c, d)) = entry_parts(e) else {
+        let Some((pid, start, c, d, _)) = entry_parts(e) else {
             continue;
         };
         match before
             .iter()
             .filter_map(|b| entry_parts(b))
-            .find(|(p, s, _, _)| *p == pid && *s == start)
+            .find(|(p, s, _, _, _)| *p == pid && *s == start)
         {
-            Some((_, _, c0, d0)) => {
+            Some((_, _, c0, d0, _)) => {
                 cpu += c.saturating_sub(c0);
                 io += d.saturating_sub(d0);
             }
@@ -699,7 +742,7 @@ pub fn network_active(st: &Store, a: &mut Activity, now: u64) -> bool {
         .alive
         .iter()
         .filter_map(|e| entry_parts(e))
-        .map(|(pid, _, _, _)| pid)
+        .map(|(pid, _, _, _, _)| pid)
         .collect();
     if network_bytes_moved(&pids).is_some_and(|n| n > 0) {
         a.last_active = now;
@@ -726,6 +769,7 @@ mod tests {
             pgid: 500,
             uid: 7,
             start_us,
+            start_id: start_us,
             comm: "x".into(),
             zombie: false,
             stopped: false,
@@ -735,6 +779,7 @@ mod tests {
             members: vec![Member {
                 pid: 600,
                 start_us: 2_000,
+                start_id: 0,
             }],
             ..Group::default()
         };

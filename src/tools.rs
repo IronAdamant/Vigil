@@ -48,7 +48,7 @@ const SINCE: Param = Param {
 const DURATION: Param = Param {
     name: "duration",
     kind: "string",
-    description: "A duration: 90s, 20m, 1h30m, or plain seconds.",
+    description: "A duration: 90s, 20m, 1h30m, or plain seconds. For vigil_expect, plain duration is the run's whole length from its start; +duration (e.g. +12m) means from now.",
     required: true,
 };
 const UNTIL: Param = Param {
@@ -98,7 +98,7 @@ pub static TOOLS: &[Tool] = &[
     },
     Tool {
         name: "vigil_expect",
-        description: "Say how long a group should take in all. Vigil asks again only if it is still idle past that.",
+        description: "Say how long a group should take in all (from its start), or pass +<duration> (e.g. +12m) for time from now. Prints the new clock-time deadline; Vigil asks again only if it is still idle past that.",
         params: &[ID, DURATION, BY],
         run: run_expect,
     },

@@ -159,12 +159,14 @@ pub fn info(pid: i32) -> Option<ProcInfo> {
     }
     let sec = rd_u64(&b, 120);
     let usec = rd_u64(&b, 128);
+    let start_us = sec * 1_000_000 + usec;
     Some(ProcInfo {
         pid: rd_u32(&b, 12) as i32,
         ppid: rd_u32(&b, 16) as i32,
         pgid: rd_u32(&b, 100) as i32,
         uid: rd_u32(&b, 20),
-        start_us: sec * 1_000_000 + usec,
+        start_us,
+        start_id: start_us,
         comm: cstr(&b[48..64]),
         zombie: rd_u32(&b, 4) == SZOMB,
         stopped: rd_u32(&b, 4) == SSTOP,

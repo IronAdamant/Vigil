@@ -57,7 +57,7 @@ pub fn native(p: &str) -> String {
     }
     let mut s = back(p);
     // An upper-case drive letter, as Windows reports it.
-    if s.len() >= 2 && s.as_bytes()[1] == b':' {
+    if s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
         let d = s[..1].to_ascii_uppercase();
         s.replace_range(..1, &d);
     }

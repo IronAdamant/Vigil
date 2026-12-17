@@ -117,6 +117,23 @@ pub fn parse_btime(proc_stat: &str) -> Option<u64> {
     None
 }
 
+/// Stable per-boot process identity token built from `/proc/sys/kernel/random/boot_id`
+/// and `/proc/<pid>/stat` field 22 (`starttime` in monotonic ticks since boot).
+/// Immune to wall-clock steps (`btime` shifts in `/proc/stat`), while changing on
+/// pid reuse or reboot.
+pub fn start_id(boot_id: &str, starttime: u64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in boot_id.trim().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    for b in starttime.to_le_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h.max(1)
+}
+
 /// Parse storage bytes (`read_bytes + write_bytes`) from `/proc/<pid>/io`.
 ///
 /// Using storage-layer `read_bytes`/`write_bytes` rather than `rchar`/`wchar`
@@ -451,5 +468,26 @@ cancelled_write_bytes: 0
         );
         assert_eq!(parse_env_var(env, "CLAUDE_CODE_SESSION"), None);
         assert_eq!(parse_env_var(env, "MISSING"), None);
+    }
+
+    #[test]
+    fn start_id_is_immune_to_wall_clock_step() {
+        let line =
+            "4210 (bash) S 100 4210 4210 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 1 0 98765 123456 100\n";
+        let st = parse_stat(line).unwrap();
+        let boot = "11111111-2222-3333-4444-555555555555";
+        let us_before = st.start_us(1_700_000_000, 100);
+        let us_after_step = st.start_us(1_700_003_600, 100);
+        assert_ne!(us_before, us_after_step);
+        // Identity token depends only on boot_id and monotonic starttime ticks.
+        let id1 = start_id(boot, st.starttime);
+        let id2 = start_id(boot, st.starttime);
+        assert_eq!(id1, id2);
+        assert_ne!(id1, 0);
+        assert_ne!(id1, start_id(boot, st.starttime + 1));
+        assert_ne!(
+            id1,
+            start_id("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", st.starttime)
+        );
     }
 }

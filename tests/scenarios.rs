@@ -831,8 +831,8 @@ fn own_log_writer_is_busy() {
 }
 
 // Adversarial run, 6 Dec: the parent waits silently while its child does the
-// work in a new session (`setsid`); the parent is busy by proxy once the
-// scan has found the child through the shared output file.
+// work in a new session (`setsid`); the process-tree sensor keeps the parent
+// busy directly, and an explicit `vigil scan` still attributes the child.
 #[test]
 fn work_in_a_setsid_child_keeps_the_parent_busy() {
     let mut e = Env::new("setsid");
@@ -847,6 +847,8 @@ fn work_in_a_setsid_child_keeps_the_parent_busy() {
         assert!(!out.contains("vigil: tparent"), "{out}");
         pause(1100);
     }
+    assert!(e.state_of("tparent").starts_with("busy"));
+    let _ = e.vigil(&["scan"]);
     let (_, list, _) = e.vigil(&["list"]);
     assert!(list.contains("detached"), "child not found:\n{list}");
     // Only this scenario's groups: the scan also registers other sessions'
@@ -861,6 +863,32 @@ fn work_in_a_setsid_child_keeps_the_parent_busy() {
             assert!(g.purpose.contains("a child of tparent"), "{g:?}");
         }
     }
+    reap(c);
+}
+
+// Q5: a bash script redirects each step to its own log file and starts a child
+// that starts a busy grandchild in a new session (`setsid`). The task stays busy.
+#[test]
+fn q5_bash_script_grandchild_writing_own_log_is_busy() {
+    let mut e = Env::new("q5tree");
+    let run_sh = e.dir.join("run.sh");
+    let step_log = e.dir.join("step1.log");
+    std::fs::write(
+        &run_sh,
+        format!(
+            "echo step1\nperl -MPOSIX -e 'my $p = fork(); if ($p == 0) {{ POSIX::setsid(); my $g = fork(); if ($g == 0) {{ POSIX::setsid(); exec(\"{}\") }} waitpid($g, 0); exit 0 }} waitpid($p, 0)' > '{}' 2>&1\necho step2\n",
+            fx("spin"),
+            step_log.display()
+        ),
+    )
+    .unwrap();
+    let c = e.task("tq5", "bash run.sh");
+    e.main_waits_on(&["tq5"]);
+    e.samples(5);
+    let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);
+    assert!(!out.contains("vigil: tq5"), "called idle:\n{out}");
+    assert!(e.state_of("tq5").starts_with("busy"));
+    let _ = e.vigil(&["kill", "tq5"]);
     reap(c);
 }
 

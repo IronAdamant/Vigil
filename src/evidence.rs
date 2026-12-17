@@ -316,7 +316,7 @@ pub fn block(f: &Finding, now: u64) -> String {
         s.push_str(&format!("  narrower:  {h}\n"));
     }
     s.push_str(&format!(
-        "  decide:    vigil expect {id} <duration> | vigil keep {id} | vigil snooze {id} <duration> | vigil kill {id}\n",
+        "  decide:    vigil expect {id} <duration> (expect <duration>: the run's whole length, from its start; +<duration> from now) | vigil keep {id} | vigil snooze {id} <duration> | vigil kill {id}\n",
         id = g.id
     ));
     s
@@ -348,7 +348,7 @@ pub fn checkin(findings: &[Finding], session: Option<&str>, now: u64, w: Watcher
             "Decide each one. Vigil's watcher starts again by itself at your next shell call or stop; do not start `vigil watch` yourself.\n",
         ),
         (Some(id), Watcher::ByHand) => s.push_str(&format!(
-            "Decide each one, then start `vigil watch --session {id}` again with run_in_background, so you are told about the next one.\n"
+            "Decide each one, then start `vigil watch --session {id}` again in the background, so you are told about the next one.\n"
         )),
         (None, _) => s.push_str("Decide each one with the commands above.\n"),
     }

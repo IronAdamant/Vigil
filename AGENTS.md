@@ -25,7 +25,7 @@ One std-only Rust crate: the `vigil` CLI and the `vigil-mcp` stdio server (`vigi
 | `src/hook.rs` | Claude Code and Antigravity (AGY) hooks, `vigil hook watch` (`asyncRewake`), AGY `agy-queue/` queueing & `PreInvocation` drain |
 | `src/watch.rs`, `src/scan.rs` | `vigil watch`, section 9 session-end cleanup, pruning, hookless `vigil scan` |
 | `src/ops.rs`, `src/cli.rs`, `src/tools.rs`, `src/mcp.rs`, `src/json.rs`, `src/ready.rs` | Shared CLI/MCP operations, strict arg parsing, 8 MCP tool definitions, stdio server, `vigil ready` |
-| `tests/` | `zero_deps.rs`, `npm_versions.rs`, `mcp.rs`, `polling.rs`, `sys_linux.rs`, `sys_macos.rs`, `sys_windows.rs`, `scenarios.rs`, `scenarios_windows.rs`, `fixtures/stall.rs` |
+| `tests/` | `zero_deps.rs`, `npm_versions.rs`, `mcp.rs`, `polling.rs`, `round6.rs`, `sys_linux.rs`, `sys_macos.rs`, `sys_windows.rs`, `scenarios.rs`, `scenarios_windows.rs`, `fixtures/stall.rs` |
 
 ## Hard Invariants
 
@@ -40,7 +40,7 @@ One std-only Rust crate: the `vigil` CLI and the `vigil-mcp` stdio server (`vigi
 9. **Strict arguments & surface:** Unknown CLI/MCP arguments are errors. New MCP tools must be registered in `tools::TOOLS` (currently 8 tools: `vigil_list`, `vigil_stale`, `vigil_show`, `vigil_expect`, `vigil_keep`, `vigil_snooze`, `vigil_release`, `vigil_kill`).
 10. **Hygiene & docs style:** No `TODO` or `FIXME` markers in `src/`. Docs use Australian spelling and plain ASCII (no em-dashes). `tests/npm_versions.rs` keeps `npm/vigil*/package.json` versions aligned with `Cargo.toml`.
 
-## Section 2 Features & Schemas (`v0.3.0`)
+## Platform & Host Features (`v0.3.0` + Unreleased)
 
 - **Linux `/proc` + `pidfd` backend (`src/sys/linux.rs`, `src/sys/procfs.rs`):**
   - Parses `/proc/<pid>/{stat,cmdline,cwd,io,fd,fdinfo,environ,exe}` and `/proc/<pid>/net/tcp*` (falling back to `/proc/net/tcp*`).

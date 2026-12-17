@@ -103,12 +103,13 @@ fn is_operator(t: &str) -> bool {
             .all(|c| matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '\n'))
 }
 
-/// The command starts a child it does not wait for: a lone `&`, `nohup`,
+/// The command starts a child it does not wait for: a POSIX background `&`
+/// (never a PowerShell call operator `&` at the start of a statement), `nohup`,
 /// `disown` or `setsid`.
 pub fn detaches(cmd: &str) -> bool {
     let t = tokens(cmd);
     t.iter().enumerate().any(|(i, w)| {
-        w == "&"
+        (w == "&" && i > 0 && !is_operator(&t[i - 1]) && t[i - 1] != "{" && t[i - 1] != "}")
             || w == "nohup"
             || w == "disown"
             || w == "setsid"

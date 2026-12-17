@@ -1,0 +1,777 @@
+//! Round 6 regression tests: process-tree sensor (Q5), expect +duration (Q3),
+//! bounded stale/list + dead findings + idle_secs (R2.6), non-ASCII safety,
+//! and PowerShell / Linux / AGY fixes.
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+fn plain(p: &Path) -> PathBuf {
+    PathBuf::from(vigil::paths::native(&p.to_string_lossy()))
+}
+
+fn stall_exe() -> &'static Path {
+    static EXE: OnceLock<PathBuf> = OnceLock::new();
+    EXE.get_or_init(|| {
+        let profile = Path::new(env!("CARGO_BIN_EXE_vigil")).parent().unwrap();
+        let name = if cfg!(windows) { "stall.exe" } else { "stall" };
+        let exe = plain(&profile.join("examples").join(name));
+        let mut c = Command::new(env!("CARGO"));
+        c.args(["build", "--locked", "--example", "stall"])
+            .current_dir(env!("CARGO_MANIFEST_DIR"));
+        if profile.file_name().is_some_and(|n| n == "release") {
+            c.arg("--release");
+        }
+        let ok = c.status().expect("cargo runs").success();
+        assert!(ok && exe.is_file(), "stall fixture builds at {exe:?}");
+        exe
+    })
+}
+
+struct TreeGuard {
+    child: Child,
+}
+
+impl Drop for TreeGuard {
+    fn drop(&mut self) {
+        let root = self.child.id() as i32;
+        if let Ok(snap) = vigil::procs::Snapshot::take() {
+            let mut pids = vec![root];
+            let mut i = 0;
+            while i < pids.len() {
+                let p = pids[i];
+                for c in snap.mine() {
+                    if c.ppid == p && !pids.contains(&c.pid) {
+                        pids.push(c.pid);
+                    }
+                }
+                i += 1;
+            }
+            for &pid in pids.iter().rev() {
+                let _ = vigil::sys::signal(pid, vigil::sys::SIGKILL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn run_vigil(
+    state: &Path,
+    dir: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+) -> (i32, String, String) {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_vigil"));
+    c.args(args)
+        .env("VIGIL_STATE_DIR", state)
+        .env("VIGIL_SAMPLE_SECS", "1")
+        .env("CLAUDE_PID", std::process::id().to_string())
+        .env("CLAUDE_CONFIG_DIR", dir.join("no-claude-config"))
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_SESSION_ID")
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if stdin.is_some() {
+        c.stdin(Stdio::piped());
+    } else {
+        c.stdin(Stdio::null());
+    }
+    let mut child = c.spawn().unwrap();
+    if let Some(body) = stdin {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+    }
+    let o = child.wait_with_output().unwrap();
+    (
+        o.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&o.stdout).into_owned(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn q5_busy_grandchild_in_own_group_writing_own_log_keeps_parent_busy() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-q5-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("project");
+    let state = root.join("state");
+    let tasks = root
+        .join("claude")
+        .join("proj")
+        .join("sess-q5")
+        .join("tasks");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&tasks).unwrap();
+
+    let out_path = tasks.join("tq5.output");
+    let step_log = dir.join("step1.log");
+    let out_file = std::fs::File::create(&out_path).unwrap();
+
+    let mut cmd = Command::new(stall_exe());
+    cmd.args(["tree", &step_log.to_string_lossy(), "light"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file.try_clone().unwrap()))
+        .stderr(Stdio::from(out_file));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _guard = TreeGuard {
+        child: cmd.spawn().unwrap(),
+    };
+
+    let cwd_j = vigil::json::Value::str(dir.display().to_string()).to_json();
+    let out_j = vigil::json::Value::str(out_path.display().to_string()).to_json();
+    let start =
+        format!(r#"{{"session_id":"sess-q5","cwd":{cwd_j},"hook_event_name":"SessionStart"}}"#);
+    run_vigil(&state, &dir, &["hook", "session-start"], Some(&start));
+
+    let post = format!(
+        r#"{{"session_id":"sess-q5","cwd":{cwd_j},"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"tu-q5","tool_input":{{"command":"bash run.sh","description":"q5 batch","run_in_background":true}},"tool_response":{{"backgroundTaskId":"tq5","backgroundOutputPath":{out_j}}}}}"#
+    );
+    run_vigil(&state, &dir, &["hook", "post-tool"], Some(&post));
+
+    let stop = format!(
+        r#"{{"session_id":"sess-q5","cwd":{cwd_j},"hook_event_name":"Stop","background_tasks":[{{"id":"tq5","status":"running"}}]}}"#
+    );
+    run_vigil(&state, &dir, &["hook", "stop"], Some(&stop));
+
+    // Wait for child + grandchild to spin up, then take 4 samples 1.1s apart.
+    std::thread::sleep(Duration::from_millis(600));
+    for _ in 0..4 {
+        let _ = run_vigil(&state, &dir, &["list"], None);
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    let t0 = Instant::now();
+    let (_, stale_out, _) = run_vigil(&state, &dir, &["stale", "--session", "sess-q5"], None);
+    let (_, list_out, _) = run_vigil(&state, &dir, &["list", "--json"], None);
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "took {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        !stale_out.contains("tq5"),
+        "parent called idle while grandchild works:\n{stale_out}\nlist:\n{list_out}"
+    );
+    let v = vigil::json::parse(&list_out).unwrap();
+    let st_text = v
+        .get("groups")
+        .and_then(|g| g.as_array())
+        .unwrap()
+        .iter()
+        .find(|g| g.get("id").and_then(|i| i.as_str()) == Some("tq5"))
+        .and_then(|g| g.get("state").and_then(|s| s.as_str()))
+        .unwrap_or("missing");
+    assert!(
+        st_text.starts_with("busy"),
+        "expected busy, got {st_text}:\n{list_out}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn q5_logwriter_grandchild_keeps_parent_busy() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-q5log-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("project");
+    let state = root.join("state");
+    let tasks = root
+        .join("claude")
+        .join("proj")
+        .join("sess-q5log")
+        .join("tasks");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&tasks).unwrap();
+
+    let out_path = tasks.join("tq5log.output");
+    let step_log = dir.join("step1.log");
+    let out_file = std::fs::File::create(&out_path).unwrap();
+
+    let mut cmd = Command::new(stall_exe());
+    cmd.args(["tree", &step_log.to_string_lossy(), "logwriter"])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(out_file.try_clone().unwrap()))
+        .stderr(Stdio::from(out_file));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let _guard = TreeGuard {
+        child: cmd.spawn().unwrap(),
+    };
+
+    let cwd_j = vigil::json::Value::str(dir.display().to_string()).to_json();
+    let out_j = vigil::json::Value::str(out_path.display().to_string()).to_json();
+    let start =
+        format!(r#"{{"session_id":"sess-q5log","cwd":{cwd_j},"hook_event_name":"SessionStart"}}"#);
+    run_vigil(&state, &dir, &["hook", "session-start"], Some(&start));
+    let post = format!(
+        r#"{{"session_id":"sess-q5log","cwd":{cwd_j},"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"tu-q5log","tool_input":{{"command":"bash run.sh","description":"q5 log","run_in_background":true}},"tool_response":{{"backgroundTaskId":"tq5log","backgroundOutputPath":{out_j}}}}}"#
+    );
+    run_vigil(&state, &dir, &["hook", "post-tool"], Some(&post));
+    let stop = format!(
+        r#"{{"session_id":"sess-q5log","cwd":{cwd_j},"hook_event_name":"Stop","background_tasks":[{{"id":"tq5log","status":"running"}}]}}"#
+    );
+    run_vigil(&state, &dir, &["hook", "stop"], Some(&stop));
+
+    std::thread::sleep(Duration::from_millis(600));
+    for _ in 0..4 {
+        let _ = run_vigil(&state, &dir, &["list"], None);
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    let (_, stale_out, _) = run_vigil(&state, &dir, &["stale", "--session", "sess-q5log"], None);
+    assert!(
+        !stale_out.contains("tq5log"),
+        "parent called idle while grandchild writes its own log:\n{stale_out}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn q3_expect_plus_duration_clock_deadline_and_decide_line() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-q3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let st = vigil::store::Store::at(&state);
+
+    let now = 2_000_000_660u64; // 11 minutes after registration
+    let reg = now - 11 * 60;
+    let g = vigil::model::Group {
+        id: "tq3".into(),
+        class: "task".into(),
+        kind: "shell".into(),
+        session: "sess-q3".into(),
+        agent: "main".into(),
+        purpose: "long compile".into(),
+        command: "cargo test".into(),
+        registered: reg,
+        pgid: 99999,
+        ..Default::default()
+    };
+    g.save(&st).unwrap();
+
+    // Check-in decide line states expect <duration> is the run's whole length from its start.
+    let f = vigil::detect::Finding {
+        kind: vigil::detect::Kind::PairIdle,
+        group: g.clone(),
+        activity: vigil::model::Activity {
+            sampled_at: now,
+            last_active: now - 120,
+            idle_samples: 4,
+            ..Default::default()
+        },
+        decision: vigil::model::Decision::default(),
+        waiters: vec!["main".into()],
+        reason: "waited on, and idle 2m".into(),
+        key: "k".into(),
+    };
+    let blk = vigil::evidence::block(&f, now);
+    assert!(
+        blk.contains("expect <duration>: the run's whole length, from its start"),
+        "{blk}"
+    );
+    assert!(blk.contains("+<duration>"), "{blk}");
+
+    // `expect +12m` means 12 minutes from now (23m total) and prints a clock-time deadline.
+    let run_now = |args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_vigil"))
+            .args(args)
+            .env("VIGIL_STATE_DIR", &state)
+            .env("VIGIL_NOW", now.to_string())
+            .output()
+            .unwrap();
+        (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+        )
+    };
+    let (code, out_plus) = run_now(&["expect", "tq3", "+12m", "--json"]);
+    assert_eq!(code, 0, "{out_plus}");
+    let v = vigil::json::parse(&out_plus).unwrap();
+    assert_eq!(
+        v.get("expect_secs").and_then(|x| x.as_u64()),
+        Some(23 * 60),
+        "{out_plus}"
+    );
+    let want_clock = vigil::kill::utc(now + 12 * 60);
+    assert_eq!(
+        v.get("deadline").and_then(|x| x.as_str()),
+        Some(want_clock.as_str()),
+        "{out_plus}"
+    );
+    let text = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+    assert!(text.contains(&want_clock), "{text}");
+
+    // Plain `expect 5m` on an 11m-old run warns that the deadline is already reached.
+    let (code2, out_short) = run_now(&["expect", "tq3", "5m"]);
+    assert_eq!(code2, 0, "{out_short}");
+    assert!(
+        out_short.contains("already reached")
+            && out_short.contains(&vigil::kill::utc(reg + 5 * 60)),
+        "{out_short}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn r2_6_polling_idle_secs_and_findings_die_with_agent_and_session() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-r26-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    let dir = root.join("project");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let st = vigil::store::Store::at(&state);
+
+    let t0 = 2_000_000_000u64;
+    let cwd_j = vigil::json::Value::str(dir.display().to_string()).to_json();
+    let hook_at = |event: &str, now: u64, body: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_vigil"));
+        c.args(["hook", event])
+            .env("VIGIL_STATE_DIR", &state)
+            .env("VIGIL_NOW", now.to_string())
+            .env("CLAUDE_PID", std::process::id().to_string())
+            .env("CLAUDE_CONFIG_DIR", dir.join("no-claude"))
+            .env_remove("CLAUDECODE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut ch = c.spawn().unwrap();
+        use std::io::Write;
+        ch.stdin.take().unwrap().write_all(body.as_bytes()).unwrap();
+        ch.wait_with_output().unwrap();
+    };
+    let stale_json = |now: u64| -> vigil::json::Value {
+        let o = Command::new(env!("CARGO_BIN_EXE_vigil"))
+            .args(["stale", "--json"])
+            .env("VIGIL_STATE_DIR", &state)
+            .env("VIGIL_NOW", now.to_string())
+            .env("CLAUDE_PID", std::process::id().to_string())
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(0));
+        vigil::json::parse(&String::from_utf8_lossy(&o.stdout)).unwrap()
+    };
+
+    // Start live session s1 and make sub-agent rev1 poll 4 times.
+    hook_at(
+        "session-start",
+        t0,
+        &format!(r#"{{"session_id":"s1","cwd":{cwd_j},"hook_event_name":"SessionStart"}}"#),
+    );
+    for n in 0..4u64 {
+        let at = t0 + n * 60;
+        let _ = vigil::poll::count(&st, "s1", "rev1", "code-reviewer", "sleep 30 && ls", at);
+    }
+
+    // 1. Live sub-agent polling finding has idle_secs == 0 (never the epoch clock ~2_000_000_000).
+    let v1 = stale_json(t0 + 200);
+    let arr1 = v1.get("stale").and_then(|x| x.as_array()).unwrap();
+    assert_eq!(arr1.len(), 1, "{v1:?}");
+    assert_eq!(
+        arr1[0].get("kind").and_then(|x| x.as_str()),
+        Some("polling")
+    );
+    assert_eq!(
+        arr1[0].get("idle_secs").and_then(|x| x.as_u64()),
+        Some(0),
+        "idle_secs must be a duration (0), not epoch clock: {arr1:?}"
+    );
+
+    // 2. When the sub-agent ends (SubagentStop), its polling finding dies.
+    hook_at(
+        "subagent-stop",
+        t0 + 210,
+        &format!(
+            r#"{{"session_id":"s1","cwd":{cwd_j},"agent_id":"rev1","agent_type":"code-reviewer","hook_event_name":"SubagentStop","background_tasks":[]}}"#
+        ),
+    );
+    let v2 = stale_json(t0 + 220);
+    assert!(
+        v2.get("stale")
+            .and_then(|x| x.as_array())
+            .unwrap()
+            .is_empty(),
+        "polling finding survived SubagentStop: {v2:?}"
+    );
+
+    // 3. When a session ends (SessionEnd), its polling findings die.
+    hook_at(
+        "session-start",
+        t0 + 300,
+        &format!(r#"{{"session_id":"s2","cwd":{cwd_j},"hook_event_name":"SessionStart"}}"#),
+    );
+    for n in 0..4u64 {
+        let _ = vigil::poll::count(
+            &st,
+            "s2",
+            "rev2",
+            "code-reviewer",
+            "sleep 30",
+            t0 + 300 + n * 10,
+        );
+    }
+    hook_at(
+        "session-end",
+        t0 + 350,
+        &format!(r#"{{"session_id":"s2","cwd":{cwd_j},"hook_event_name":"SessionEnd"}}"#),
+    );
+    let v3 = stale_json(t0 + 360);
+    assert!(
+        v3.get("stale")
+            .and_then(|x| x.as_array())
+            .unwrap()
+            .is_empty(),
+        "polling finding survived SessionEnd: {v3:?}"
+    );
+
+    // 4. Stale polling record older than POLL_WINDOW_SECS (30m) is not reported.
+    for n in 0..4u64 {
+        let _ = vigil::poll::count(
+            &st,
+            "s1",
+            "rev3",
+            "code-reviewer",
+            "sleep 30",
+            t0 + 400 + n * 10,
+        );
+    }
+    let v4 = stale_json(t0 + 400 + 3600);
+    assert!(
+        v4.get("stale")
+            .and_then(|x| x.as_array())
+            .unwrap()
+            .is_empty(),
+        "expired polling finding still reported: {v4:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn r2_6_bounded_list_and_stale_prunes_old_sessions_and_keeps_cross_fields() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-fast-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let st = vigil::store::Store::at(&state);
+
+    let now = 2_000_000_000u64;
+    let old = now - 10 * 86400; // 10 days ago (> KEEP_RECORDS_SECS)
+    vigil::model::Session {
+        id: "old-sess".into(),
+        project: "/tmp/p".into(),
+        started: old,
+        ended: old + 60,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+    // Populate 60 dead pgid==0 groups (the exact pattern that caused resolve() O(N*P) hangs).
+    for i in 0..60 {
+        let id = format!("dead-{i}");
+        vigil::model::Group {
+            id: id.clone(),
+            class: "task".into(),
+            kind: "shell".into(),
+            session: "old-sess".into(),
+            agent: "main".into(),
+            command: "echo hi".into(),
+            output: "/nonexistent/dead.output".into(),
+            registered: old,
+            pgid: 0,
+            ..Default::default()
+        }
+        .save(&st)
+        .unwrap();
+        vigil::model::Activity {
+            id,
+            gone_at: old + 10,
+            ..Default::default()
+        }
+        .save(&st)
+        .unwrap();
+    }
+    // Plus 1 ended group in a current session within 24h so we verify CROSS.md JSON fields.
+    vigil::model::Session {
+        id: "cur-sess".into(),
+        project: "/tmp/p".into(),
+        started: now - 100,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+    vigil::model::Group {
+        id: "recent-1".into(),
+        class: "task".into(),
+        kind: "shell".into(),
+        session: "cur-sess".into(),
+        agent: "a1".into(),
+        agent_type: "builder".into(),
+        command: "cargo test".into(),
+        registered: now - 60,
+        pgid: 1234,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+    vigil::model::Activity {
+        id: "recent-1".into(),
+        gone_at: now - 10,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+
+    let t0 = Instant::now();
+    let o = Command::new(env!("CARGO_BIN_EXE_vigil"))
+        .args(["list", "--session", "cur-sess", "--all", "--json"])
+        .env("VIGIL_STATE_DIR", &state)
+        .env("VIGIL_NOW", now.to_string())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0));
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "list took {:?}",
+        t0.elapsed()
+    );
+    let v = vigil::json::parse(&String::from_utf8_lossy(&o.stdout)).unwrap();
+    let rows = v.get("groups").and_then(|x| x.as_array()).unwrap();
+    assert_eq!(rows.len(), 1);
+    for key in [
+        "id", "class", "owner", "state", "command", "age_secs", "pgid",
+    ] {
+        assert!(
+            rows[0].get(key).is_some(),
+            "missing CROSS.md field {key}: {rows:?}"
+        );
+    }
+    assert_eq!(
+        rows[0].get("owner").and_then(|x| x.as_str()),
+        Some("builder a1")
+    );
+    // Old session and its 60 dead groups were pruned!
+    assert!(
+        vigil::model::Session::load(&st, "old-sess").is_none(),
+        "old-sess was not pruned"
+    );
+    assert!(
+        vigil::model::Group::load(&st, "dead-0").is_none(),
+        "dead-0 was not pruned"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn finding2_non_ascii_powershell_wait_does_not_panic() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-utf8-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let st = vigil::store::Store::at(&state);
+
+    let cmd = r#"while (-not (Test-Path "$été/ready")) { Start-Sleep 2 }"#;
+    let env = |_: &str| Some("/tmp".to_string());
+    assert!(vigil::shell::is_wait(cmd));
+    assert_eq!(vigil::shell::file_wait_env(cmd, "", &env), None);
+
+    // Record it as a live Monitor wait (exact Finding 2 reproduction) and run list, stale, show.
+    let now = 2_000_000_000u64;
+    vigil::model::Group {
+        id: "mon-utf8".into(),
+        class: "task".into(),
+        kind: "monitor".into(),
+        session: "sess-utf8".into(),
+        agent: "main".into(),
+        command: cmd.into(),
+        registered: now - 600,
+        expires: now + 600,
+        ..Default::default()
+    }
+    .save(&st)
+    .unwrap();
+
+    for args in [&["list"][..], &["stale"][..], &["show", "mon-utf8"][..]] {
+        let o = Command::new(env!("CARGO_BIN_EXE_vigil"))
+            .args(args)
+            .env("VIGIL_STATE_DIR", &state)
+            .env("VIGIL_NOW", now.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(
+            o.status.code(),
+            Some(0),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+
+    #[cfg(all(windows, target_pointer_width = "64"))]
+    {
+        assert_eq!(vigil::sys::match_env_entry("é=val", "PATH"), None);
+        assert_eq!(
+            vigil::sys::match_env_entry("é=val", "é").as_deref(),
+            Some("val")
+        );
+        assert_eq!(
+            vigil::sys::match_env_entry("=C:=C:\\work", "=C:").as_deref(),
+            Some("C:\\work")
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn finding7_powershell_wait_and_timer_fixes() {
+    use vigil::shell::{ends_in_sleep, is_poll, is_timer, is_wait};
+
+    // Start-Sleep -Milli 300 / -Milliseconds 300 is 0.3s, NOT 300s!
+    assert!(!is_timer("Start-Sleep -Milli 300"));
+    assert!(!is_timer("Start-Sleep -Milliseconds 300"));
+    assert!(!is_timer("Start-Sleep -Mi 300"));
+    assert!(is_timer("Start-Sleep -Milli 15000"));
+    assert!(is_timer("Start-Sleep -Sec 30"));
+
+    // `do { cargo test } until ($LASTEXITCODE -eq 0)` is a retry loop, NOT a wait.
+    assert!(!is_wait("do { cargo test } until ($LASTEXITCODE -eq 0)"));
+    assert!(is_wait("do { Start-Sleep 2 } until (Test-Path ready.flag)"));
+
+    // PowerShell block comments `<# ... #>` must not trigger wait detection.
+    assert!(!is_wait("<# Wait-Process -Id 99 #> cargo test"));
+
+    // PowerShell here-string with apostrophe must not leak its contents as commands.
+    assert!(!is_wait(
+        "Set-Content out.txt @'\nit's a Wait-Process note\n'@"
+    ));
+    assert!(!is_wait("Set-Content out.txt @\"\ndon't Wait-Process\n\"@"));
+
+    // Receive-Job -Wait and [Threading.Thread]::Sleep(60000) ARE recognised.
+    assert!(is_wait("Receive-Job -Id 1 -Wait"));
+    assert!(is_wait("Receive-Job -Job $j -Wait -AutoRemoveJob"));
+    assert!(!is_wait("Receive-Job -Id 1"));
+    assert!(is_timer("[Threading.Thread]::Sleep(60000)"));
+    assert!(is_timer("[System.Threading.Thread]::Sleep(15000)"));
+    assert!(!is_timer("[Threading.Thread]::Sleep(500)"));
+    assert!(is_poll("[Threading.Thread]::Sleep(60000)", ""));
+    assert!(ends_in_sleep(
+        "cargo build; [Threading.Thread]::Sleep(60000)"
+    ));
+    assert!(is_wait(
+        "while (-not (Test-Path done)) { [Threading.Thread]::Sleep(2000) }"
+    ));
+}
+
+#[test]
+fn findings_3_5_8_agy_background_ampersand_and_host_neutral_nudges() {
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-agy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let state = root.join("state");
+    let dir = root.join("project");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let cwd_j = vigil::json::Value::str(dir.display().to_string()).to_json();
+    let now = 2_000_000_000u64;
+
+    let run_hook = |event: &str, at: u64, payload: &str| -> String {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_vigil"));
+        c.args(["hook", event])
+            .env("VIGIL_STATE_DIR", &state)
+            .env("VIGIL_NOW", at.to_string())
+            .env("CLAUDE_CONFIG_DIR", dir.join("no-claude"))
+            .env_remove("CLAUDECODE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut ch = c.spawn().unwrap();
+        use std::io::Write;
+        ch.stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        String::from_utf8_lossy(&ch.wait_with_output().unwrap().stdout)
+            .trim()
+            .to_string()
+    };
+
+    // Finding 8: SessionStart brief, polling nudge, HOLD_TEXT, checkin never name `run_in_background`.
+    let start_out = run_hook(
+        "session-start",
+        now,
+        &format!(
+            r#"{{"hookEventName":"SessionStart","conversationId":"conv-r6","workspacePaths":[{cwd_j}]}}"#
+        ),
+    );
+    assert!(!start_out.contains("run_in_background"), "{start_out}");
+    assert!(!vigil::poll::nudge(4).contains("run_in_background"));
+    assert!(!vigil::hook::WATCH_LINE.contains("run_in_background"));
+    assert!(!vigil::hook::HOLD_TEXT.contains("run_in_background"));
+
+    // Finding 3: AGY background command (IsDaemon:true, and text response with task id) IS registered.
+    let daemon_post = format!(
+        r#"{{"hookEventName":"PostToolUse","conversationId":"conv-r6","cwd":{cwd_j},"toolCall":{{"id":"call-d1","name":"run_command","args":{{"CommandLine":"npm run dev","toolSummary":"Dev server","IsDaemon":true}}}}}}"#
+    );
+    assert_eq!(run_hook("post-tool", now + 1, &daemon_post), "{}");
+    let text_bg_post = format!(
+        r#"{{"hookEventName":"PostToolUse","conversationId":"conv-r6","cwd":{cwd_j},"toolCall":{{"id":"call-d2","name":"run_command","args":{{"CommandLine":"cargo test","toolSummary":"Run tests"}}}},"toolResponse":"Tool is running as a background task with task id: conv-r6/task-42\nTask logs are available at: file:///C:/tmp/task-42.log"}}"#
+    );
+    assert_eq!(run_hook("post-tool", now + 2, &text_bg_post), "{}");
+    let st = vigil::store::Store::at(&state);
+    assert!(
+        vigil::model::Group::load(&st, "agy-call-d1").is_some(),
+        "IsDaemon command not registered"
+    );
+    let g2 = vigil::model::Group::load(&st, "conv-r6-task-42")
+        .expect("background task id from text response not registered");
+    assert!(!g2.output.is_empty(), "log path not extracted: {g2:?}");
+
+    // Finding 5: PowerShell call operator `&` is NOT a POSIX detach; 4 runs trigger polling nudge.
+    let ps_cmd = r#"Start-Sleep -Seconds 30; & "C:\tools\gh.exe" pr checks 7"#;
+    assert!(!vigil::shell::detaches(ps_cmd));
+    let cmd_j = vigil::json::Value::str(ps_cmd).to_json();
+    for n in 0..4u64 {
+        let at = now + 10 + n * 40;
+        let pre = format!(
+            r#"{{"hookEventName":"PreToolUse","conversationId":"conv-r6","cwd":{cwd_j},"toolCall":{{"id":"ps-{n}","name":"run_command","args":{{"CommandLine":{cmd_j},"toolSummary":"poll pr"}}}}}}"#
+        );
+        assert_eq!(run_hook("pre-tool", at, &pre), r#"{"decision":"allow"}"#);
+        let post = format!(
+            r#"{{"hookEventName":"PostToolUse","conversationId":"conv-r6","cwd":{cwd_j},"toolCall":{{"id":"ps-{n}","name":"run_command","args":{{"CommandLine":{cmd_j},"toolSummary":"poll pr"}}}}}}"#
+        );
+        assert_eq!(run_hook("post-tool", at + 30, &post), "{}");
+    }
+    let pre_inv = format!(
+        r#"{{"hookEventName":"PreInvocation","conversationId":"conv-r6","cwd":{cwd_j},"invocationNum":1}}"#
+    );
+    let reply = run_hook("pre-invocation", now + 200, &pre_inv);
+    assert!(
+        reply.contains("this is your 4th short wait"),
+        "PowerShell & broke polling nudge: {reply}"
+    );
+    assert!(!reply.contains("run_in_background"), "{reply}");
+    let _ = std::fs::remove_dir_all(&root);
+}

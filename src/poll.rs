@@ -55,10 +55,28 @@ fn ordinal(n: u64) -> String {
 /// What the agent is told at its `n`th short wait in the window.
 pub fn nudge(n: u64) -> String {
     format!(
-        "vigil: this is your {} short wait in the last {}, and each one costs you another turn. Stop polling: start one wait in the background (run_in_background) that ends when what you wait for is done, then end your turn; you will be told when it ends.",
+        "vigil: this is your {} short wait in the last {}, and each one costs you another turn. Stop polling: start one wait in the background that ends when what you wait for is done, then end your turn; you will be told when it ends.",
         ordinal(n),
         fmt_duration(window())
     )
+}
+
+/// Remove any polling record for `agent` in `sid` (the agent has ended).
+pub fn clear_agent(st: &Store, sid: &str, agent: &str) {
+    let name = format!("{sid}-{agent}");
+    if store::safe_name(&name) {
+        st.remove(DIR, &name);
+    }
+}
+
+/// Remove every polling record belonging to an ended session `sid`.
+pub fn clear_session(st: &Store, sid: &str) {
+    let prefix = format!("{sid}-");
+    for name in st.list(DIR) {
+        if name.starts_with(&prefix) {
+            st.remove(DIR, &name);
+        }
+    }
 }
 
 /// Count one short wait of `agent` (a foreground wait that returned within
@@ -117,10 +135,10 @@ pub fn count(
     due.then(|| nudge(n))
 }
 
-/// The main agent's findings: each sub-agent found polling, once (its key is
-/// per agent and session). The main agent's own polling is told to it at
-/// the moment and not again.
-pub fn findings(st: &Store, scope: &Scope) -> Vec<Finding> {
+/// The main agent's findings: each live sub-agent found polling within the
+/// current window, once (its key is per agent and session). Findings die with
+/// their agent and their session.
+pub fn findings(st: &Store, scope: &Scope, now: u64) -> Vec<Finding> {
     let mut out = Vec::new();
     for name in st.list(DIR) {
         let Some(r) = st.read(DIR, &name) else {
@@ -129,6 +147,18 @@ pub fn findings(st: &Store, scope: &Scope) -> Vec<Finding> {
         let (sid, agent) = (s(&r, "session"), s(&r, "agent"));
         let flagged_at = u(&r, "flagged_at");
         if flagged_at == 0 || agent == "main" || agent.is_empty() {
+            continue;
+        }
+        if !crate::detect::session_alive(st, &sid, now) {
+            st.remove(DIR, &name);
+            continue;
+        }
+        if crate::model::Waiter::load(st, &sid, &agent).ended_at > 0 {
+            st.remove(DIR, &name);
+            continue;
+        }
+        let at = u(&r, "at");
+        if at == 0 || now.saturating_sub(at) >= window() {
             continue;
         }
         if scope.session.as_ref().is_some_and(|x| *x != sid) {

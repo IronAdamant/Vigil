@@ -77,7 +77,7 @@ fn lock(st: &Store, name: &str) -> Result<Lock, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("vigil: cannot write {dir:?}: {e}"))?;
     }
     let me = std::process::id() as i32;
-    let start = sys::info(me).map(|p| p.start_us).unwrap_or(0);
+    let start = sys::info(me).map(|p| p.identity()).unwrap_or(0);
     let mine = format!("{me} {start}");
     for _ in 0..2 {
         match std::fs::OpenOptions::new()
@@ -141,9 +141,16 @@ pub fn rule_kills(st: &Store, now: u64) -> (Vec<String>, bool) {
 }
 
 /// Remove the records of sessions that ended, once all their groups have
-/// been gone for `KEEP_RECORDS_SECS`, and old delivery marks.
+/// been gone for `KEEP_RECORDS_SECS`, dead polling records, and old delivery
+/// marks.
 pub fn prune(st: &Store, now: u64) {
     let old = |t: u64| t > 0 && now.saturating_sub(t) >= KEEP_RECORDS_SECS;
+    // Detect sessions whose host process exited without firing SessionEnd.
+    for s in Session::all(st) {
+        if s.ended == 0 {
+            let _ = detect::session_alive(st, &s.id, now);
+        }
+    }
     let mut live_sessions = std::collections::BTreeSet::new();
     for g in Group::all(st) {
         let a = Activity::load(st, &g.id);
@@ -169,7 +176,24 @@ pub fn prune(st: &Store, now: u64) {
             let _ = std::fs::remove_file(st.file(&format!("watch/{}.lock", s.id)));
         }
     }
-    for dir in ["told", "throttle", "pending", "polls", "agy-queue"] {
+    for name in st.list("polls") {
+        let Some(v) = st.read("polls", &name) else {
+            st.remove("polls", &name);
+            continue;
+        };
+        let at = store::u(&v, "at");
+        let sid = store::s(&v, "session");
+        let agent = store::s(&v, "agent");
+        let dead_session = !sid.is_empty() && !detect::session_alive(st, &sid, now);
+        let dead_agent = !sid.is_empty()
+            && !agent.is_empty()
+            && agent != "main"
+            && Waiter::load(st, &sid, &agent).ended_at > 0;
+        if old(at) || at == 0 || dead_session || dead_agent {
+            st.remove("polls", &name);
+        }
+    }
+    for dir in ["told", "throttle", "pending", "agy-queue"] {
         for name in st.list(dir) {
             let at = st.read(dir, &name).map(|v| store::u(&v, "at")).unwrap_or(0);
             if old(at) || at == 0 {
@@ -177,6 +201,28 @@ pub fn prune(st: &Store, now: u64) {
             }
         }
     }
+}
+
+/// Run [`prune`] at most once every 10 minutes on `list`/`stale` calls (or
+/// immediately if many records have accumulated), keeping read calls fast
+/// while ensuring old sessions are pruned even when `vigil watch` is not used.
+pub fn prune_if_due(st: &Store, now: u64) {
+    let last = st
+        .read("throttle", "prune")
+        .map(|v| store::u(&v, "at"))
+        .unwrap_or(0);
+    if now.saturating_sub(last) < 600
+        && st.list("groups").len() <= 200
+        && st.list("polls").len() <= 20
+    {
+        return;
+    }
+    let _ = st.write(
+        "throttle",
+        "prune",
+        &crate::json::Value::obj(vec![("at", crate::json::Value::uint(now))]),
+    );
+    prune(st, now);
 }
 
 /// Is anything in scope left to watch? Returns the pids to wait on, and
