@@ -587,7 +587,9 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         .session
         .as_ref()
         .and_then(|s| Session::load(st, s))
-        .map(|s| s.project);
+        .map(|s| s.project)
+        .filter(|p| !p.is_empty())
+        .map(|p| crate::paths::real(&p));
     let all = Group::all(st);
     let mut live_groups: Vec<Group> = Vec::new();
     let mut acts = std::collections::HashMap::new();
@@ -642,9 +644,9 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         note_unknown_session_end(st, &g, &a, now);
         let ours = scope.session.as_ref().is_none_or(|s| *s == g.session);
         let alive = session_alive(st, &g.session, now);
-        let same_project = current_project
-            .as_ref()
-            .is_some_and(|p| !p.is_empty() && *p == g.project);
+        let same_project = current_project.as_deref().is_some_and(|p| {
+            !g.project.is_empty() && crate::paths::same(p, &crate::paths::real(&g.project))
+        });
         if !ours && (!same_project || alive) {
             continue;
         }
@@ -880,7 +882,8 @@ pub fn sample_scoped(st: &Store, session: Option<&str>, now: u64) -> std::io::Re
     let current_project = session
         .and_then(|s| Session::load(st, s))
         .map(|s| s.project)
-        .filter(|p| !p.is_empty());
+        .filter(|p| !p.is_empty())
+        .map(|p| crate::paths::real(&p));
     let mut all = Group::all(st);
     all.sort_by_key(|g| g.registered);
     let mut claimed: std::collections::HashSet<i32> = all
@@ -897,7 +900,9 @@ pub fn sample_scoped(st: &Store, session: Option<&str>, now: u64) -> std::io::Re
         }
         if let Some(sid) = session {
             if g.session != sid {
-                let same_project = current_project.as_deref() == Some(g.project.as_str());
+                let same_project = current_project.as_deref().is_some_and(|p| {
+                    !g.project.is_empty() && crate::paths::same(p, &crate::paths::real(&g.project))
+                });
                 if !same_project || session_alive(st, &g.session, now) {
                     continue;
                 }

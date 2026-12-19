@@ -909,6 +909,11 @@ fn p1_agy_is_daemon_without_log_path_resolves_monitors_and_kills() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1083,6 +1088,11 @@ fn p2_agy_is_daemon_concurrent_quoted_relative_ampersand_and_delayed() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1095,8 +1105,8 @@ fn p2_agy_is_daemon_concurrent_quoted_relative_ampersand_and_delayed() {
     };
 
     // 1. Two concurrent identical daemons.
-    let g1 = spawn_stall("p2-same");
-    let g2 = spawn_stall("p2-same");
+    let mut g1 = spawn_stall("p2-same");
+    let mut g2 = spawn_stall("p2-same");
     // 2. Quoted path with spaces, `& "path"`, and relative `.\stall.exe`.
     let _g_space = spawn_stall("p2-space");
     let _g_amp = spawn_stall("p2-amp");
@@ -1157,8 +1167,8 @@ fn p2_agy_is_daemon_concurrent_quoted_relative_ampersand_and_delayed() {
     // Killing agy-d2 kills only its pid and leaves the other concurrent daemon alive.
     let (code, kout, kerr) = run_vigil(&state, &dir, &["kill", "agy-d2"], None);
     assert_eq!(code, 0, "{kout}{kerr}");
-    let alive1 = vigil::sys::alive(g1.child.id() as i32);
-    let alive2 = vigil::sys::alive(g2.child.id() as i32);
+    let alive1 = g1.child.try_wait().unwrap().is_none();
+    let alive2 = g2.child.try_wait().unwrap().is_none();
     assert!(
         alive1 ^ alive2,
         "expected exactly one of d1/d2 alive: alive1={alive1} alive2={alive2}"
@@ -1509,6 +1519,11 @@ fn p3_agy_is_daemon_multi_statement_semi_pipe_env_and_cd() {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1664,5 +1679,84 @@ fn combo1_owner_has_no_leading_space_when_agent_type_empty() {
         "reviewer agent-vigil-2",
         "list:\n{list_out}"
     );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_symlinked_project_sees_leftovers_and_stale() {
+    use std::os::unix::process::CommandExt;
+
+    let root = plain(&std::fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap())
+        .join(format!("r6-symproj-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let real_dir = root.join("real-proj");
+    let link_dir = root.join("link-proj");
+    let state = root.join("state");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+    let mut cmd = Command::new(stall_exe());
+    cmd.args(["light", "sym-leftover-marker"])
+        .current_dir(&real_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let _guard = TreeGuard {
+        child: cmd.spawn().unwrap(),
+    };
+
+    let real_j = vigil::json::Value::str(real_dir.display().to_string()).to_json();
+    let link_j = vigil::json::Value::str(link_dir.display().to_string()).to_json();
+    let cmdline = format!("{} light sym-leftover-marker", stall_exe().display());
+    let cmd_j = vigil::json::Value::str(&cmdline).to_json();
+
+    let start_old = format!(
+        r#"{{"session_id":"sess-old-sym","cwd":{real_j},"hook_event_name":"SessionStart"}}"#
+    );
+    run_vigil(
+        &state,
+        &real_dir,
+        &["hook", "session-start"],
+        Some(&start_old),
+    );
+    let post = format!(
+        r#"{{"hookEventName":"PostToolUse","conversationId":"sess-old-sym","cwd":{real_j},"toolCall":{{"id":"sym-bg","name":"run_command","args":{{"CommandLine":{cmd_j},"toolSummary":"leftover","IsDaemon":true}}}}}}"#
+    );
+    run_vigil(&state, &real_dir, &["hook", "post-tool"], Some(&post));
+    // Sample so the leftover resolves and has a live sample before the old session ends.
+    let _ = run_vigil(&state, &real_dir, &["list"], None);
+    let end_old =
+        format!(r#"{{"session_id":"sess-old-sym","cwd":{real_j},"hook_event_name":"SessionEnd"}}"#);
+    run_vigil(&state, &real_dir, &["hook", "session-end"], Some(&end_old));
+
+    // New session starts using the symlink alias path (analogous to /tmp vs /private/tmp).
+    let start_new = format!(
+        r#"{{"session_id":"sess-new-sym","cwd":{link_j},"hook_event_name":"SessionStart"}}"#
+    );
+    let (_, start_out, _) = run_vigil(
+        &state,
+        &link_dir,
+        &["hook", "session-start"],
+        Some(&start_new),
+    );
+    assert!(
+        start_out.contains("agy-sym-bg"),
+        "session-start via symlinked cwd missed leftover:\n{start_out}"
+    );
+
+    let (_, stale_out, _) = run_vigil(
+        &state,
+        &link_dir,
+        &["stale", "--session", "sess-new-sym", "--json"],
+        None,
+    );
+    assert!(
+        stale_out.contains("agy-sym-bg"),
+        "stale via symlinked cwd missed leftover:\n{stale_out}"
+    );
+
     let _ = std::fs::remove_dir_all(&root);
 }

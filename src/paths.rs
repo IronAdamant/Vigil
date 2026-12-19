@@ -86,10 +86,11 @@ pub fn join(base: &str, rel: &str) -> String {
     }
 }
 
-/// The path with links resolved when it exists, else as given; in this
-/// system's form. On Windows a file that does not exist yet is resolved
-/// through the nearest folder that does, so a short name on the way
-/// (`RUNNER~1` for `runneradmin`) becomes the name the OS reports.
+/// The path with links resolved when it exists, else through the nearest
+/// ancestor folder that exists; in this system's form. On Windows a short
+/// name on the way (`RUNNER~1` for `runneradmin`) becomes the name the OS
+/// reports; on macOS `/tmp/...` and `/var/...` become `/private/tmp/...`
+/// and `/private/var/...` even before the leaf file exists.
 pub fn real(p: &str) -> String {
     let n = native(p);
     let full = std::path::Path::new(&n);
@@ -102,19 +103,28 @@ pub fn real(p: &str) -> String {
             };
         }
         match at.parent() {
-            Some(up) if cfg!(windows) && !up.as_os_str().is_empty() => at = up,
+            Some(up) if !up.as_os_str().is_empty() => at = up,
             _ => return n,
         }
     }
 }
 
+fn trim_unix(s: &str) -> &str {
+    let t = s.trim_end_matches('/');
+    if t.is_empty() && s.starts_with('/') {
+        "/"
+    } else {
+        t
+    }
+}
+
 /// The same file or folder name (on Windows: whatever the case and the
-/// separators).
+/// separators; on Unix: ignoring redundant trailing `/`).
 pub fn same(a: &str, b: &str) -> bool {
     if cfg!(windows) {
         native(a).eq_ignore_ascii_case(&native(b))
     } else {
-        a == b
+        trim_unix(a) == trim_unix(b)
     }
 }
 
@@ -125,9 +135,17 @@ pub fn within(p: &str, dir: &str) -> bool {
             native(p).to_ascii_lowercase(),
             native(dir).to_ascii_lowercase(),
         );
-        p == d || p.starts_with(&format!("{}\\", d.trim_end_matches('\\')))
+        let d = d.trim_end_matches('\\');
+        !d.is_empty() && (p == d || p.starts_with(&format!("{d}\\")))
     } else {
-        p == dir || p.starts_with(&format!("{dir}/"))
+        let (p, d) = (trim_unix(p), trim_unix(dir));
+        if d.is_empty() {
+            return false;
+        }
+        if d == "/" {
+            return p.starts_with('/');
+        }
+        p == d || p.starts_with(&format!("{d}/"))
     }
 }
 
@@ -169,9 +187,35 @@ mod tests {
         assert!(is_abs("/a/b") && !is_abs("a/b") && !is_abs("C:/x"));
         assert_eq!(native("/tmp/x.log"), "/tmp/x.log");
         assert_eq!(join("/a/b/", "c/d"), "/a/b/c/d");
-        assert!(same("/a/b", "/a/b") && !same("/a/b", "/A/b"));
+        assert!(same("/a/b", "/a/b") && same("/a/b/", "/a/b") && !same("/a/b", "/A/b"));
         assert!(within("/a/b/c", "/a/b") && within("/a/b", "/a/b") && !within("/a/bc", "/a/b"));
+        assert!(within("/var/folders/x/T/sub", "/var/folders/x/T/"));
+        assert!(within("/var/folders/x/T", "/var/folders/x/T/"));
+        assert!(!within("/var/folders/x/T2", "/var/folders/x/T/"));
+        assert!(within("/a/b", "/") && within("/", "/") && !within("rel", "/"));
+        assert!(!within("/a", ""));
         assert_eq!(file_name("/usr/local/bin/vigil"), "vigil");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_missing_file_resolves_symlinked_ancestor() {
+        let dir = std::env::temp_dir().join(format!("vigil-real-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target = dir.join("real_dir");
+        let link = dir.join("link_dir");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let missing = link.join("missing_sub").join("out.log");
+        let expected = std::fs::canonicalize(&target)
+            .unwrap()
+            .join("missing_sub")
+            .join("out.log");
+        assert_eq!(
+            real(&missing.to_string_lossy()),
+            expected.to_string_lossy().as_ref()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(windows)]
