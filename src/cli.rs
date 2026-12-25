@@ -2,7 +2,9 @@
 //! a kill that left survivors, 2 error.
 
 use crate::json::Value;
-use crate::ops::{self, Answer};
+use crate::model::HostKind;
+use crate::ops::{self, Answer, QueryOpts};
+use crate::root;
 use crate::store::{self, Store};
 use crate::{hook, mcp, scan, watch};
 use std::io::Read;
@@ -12,40 +14,48 @@ vigil: watch the background processes agents start, and tell the main agent
 when one needs a decision. It measures and reports; the agent decides. std only.
 
 Usage:
-  vigil list [--all | --since DURATION] [--session ID] [--json]
+  vigil list [--all | --since DURATION] [--session ID] [--project-root PATH]
+             [--allow-home-root] [--verbose] [--json]
                           watched groups: id, class, owner, age, idle, state, waiters;
-                          --all adds those that ended in the last 24h, --since
-                          those that ended within DURATION
-  vigil stale [--session ID] [--json]
+                          compact by default (<= 2-4 KB); --verbose for full output
+  vigil stale [--session ID] [--project-root PATH] [--allow-home-root]
+              [--verbose] [--json]
                           what needs a decision now, with evidence (changes nothing)
-  vigil show ID [--json]  the full evidence block for one group
-  vigil watch [--session ID] [--once]
+  vigil show ID [--project-root PATH] [--allow-home-root] [--verbose] [--json]
+                          the evidence block for one group
+  vigil watch [--session ID] [--once] [--project-root PATH] [--allow-home-root]
                           run in the background: silent while busy or after a
                           clean finish, exits only with a check-in when one is due
-                          (default session: $CLAUDE_CODE_SESSION_ID)
-  vigil expect ID [+]DURATION [--by WHO]
+                          (default session: $CLAUDE_CODE_SESSION_ID or $ANTIGRAVITY_CONVERSATION_ID)
+  vigil expect ID [+]DURATION [--by WHO] [--project-root PATH] [--allow-home-root]
                           how long it should take in all (from start), or +DURATION from now
-  vigil keep ID [--until DURATION] [--by WHO]
+  vigil keep ID [--until DURATION] [--by WHO] [--project-root PATH] [--allow-home-root]
                           leave it alone; nothing automatic touches it
-  vigil snooze ID DURATION [--by WHO]   ask again later
-  vigil release ID [--by WHO]           drop a keep mark or a snooze
-  vigil kill ID [--reason TEXT] [--unowned] [--by WHO] [--json]
+  vigil snooze ID DURATION [--by WHO] [--project-root PATH] [--allow-home-root]
+                          ask again later
+  vigil release ID [--by WHO] [--project-root PATH] [--allow-home-root]
+                          drop a keep mark or a snooze
+  vigil kill ID [--reason TEXT] [--unowned] [--by WHO] [--project-root PATH]
+             [--allow-home-root] [--json]
                           announce in its output, TERM, KILL after 2 s, prove gone
-  vigil scan [--json]     register task shells, detached children and unmarked
+  vigil scan [--project-root PATH] [--allow-home-root] [--json]
+                          register task shells, detached children and unmarked
                           leftovers the hooks did not (works without hooks)
-  vigil hook EVENT        Claude Code / AGY hook input on stdin (session-start,
-                          session-end, pre-tool, post-tool, stop, subagent-stop,
-                          prompt-submit, pre-invocation); prints hook output or {}
-  vigil hook watch [--for DURATION]
+  vigil hook [--host agy|claude|generic] EVENT
+                          host hook input on stdin (session-start, session-end,
+                          pre-tool, post-tool, stop, subagent-stop, prompt-submit,
+                          pre-invocation); prints hook output or {}
+  vigil hook [--host agy|claude|generic] watch [--for DURATION]
                           the watcher as an asyncRewake hook: exits 0 in silence
                           when all ended cleanly, 2 with the check-in when one is
                           due (runs at most DURATION, default 23h55m)
-  vigil ready [--json]    readiness line for Mem-Harness
+  vigil ready [--project-root PATH] [--allow-home-root] [--verbose] [--json]
+                          readiness line with 5-state health enum
   vigil mcp               run the stdio MCP server (same as vigil-mcp)
   vigil help | --version
 
 DURATION is 90s, 20m, 1h30m, 7d or plain seconds. WHO defaults to main inside
-Claude Code, user elsewhere. State lives in $VIGIL_STATE_DIR, else
+Claude Code or AGY, user elsewhere. State lives in $VIGIL_STATE_DIR, else
 $XDG_STATE_HOME/vigil, else ~/.local/state/vigil (Windows: %LOCALAPPDATA%\\vigil).
 
 Exit status: 0 done, 1 refused (or a kill left survivors), 2 error.
@@ -77,6 +87,23 @@ impl Args {
         self.val("--by")
             .map(str::to_string)
             .unwrap_or_else(ops::default_by)
+    }
+    fn query_opts(&self) -> QueryOpts<'_> {
+        QueryOpts {
+            session: self.val("--session"),
+            project_root: self.val("--project-root"),
+            allow_home_root: self.on("--allow-home-root"),
+            verbose: self.on("--verbose"),
+        }
+    }
+    fn validate_project_root(&self) -> Result<Option<String>, String> {
+        match self.val("--project-root") {
+            Some(raw) => Ok(Some(root::resolve_project_root(
+                raw,
+                self.on("--allow-home-root"),
+            )?)),
+            None => Ok(None),
+        }
     }
 }
 
@@ -133,6 +160,52 @@ fn print(a: &Args, ans: Answer) {
     }
 }
 
+fn read_stdin_bounded() -> String {
+    let mut input = String::new();
+    let _ = std::io::stdin()
+        .take(4 * 1024 * 1024)
+        .read_to_string(&mut input);
+    input
+}
+
+fn run_hook_cmd(rest: &[String]) -> Result<i32, String> {
+    let a = parse(rest, &["--host", "--for"], &[])?;
+    let host = match a.val("--host") {
+        Some(raw) => Some(
+            HostKind::parse(raw)
+                .ok_or_else(|| format!("unknown host {raw:?}; expected agy, claude, or generic"))?,
+        ),
+        None => None,
+    };
+    want(
+        &a,
+        1,
+        "hook [--host agy|claude|generic] EVENT < hook-input.json",
+    )?;
+    let event = a.pos[0].as_str();
+    if event == "watch" {
+        let budget = match a.val("--for") {
+            Some(d) => crate::model::parse_duration(d)
+                .filter(|s| *s > 0)
+                .ok_or_else(|| format!("not a duration: {d:?}"))?,
+            None => hook::HOOK_WATCH_SECS,
+        };
+        let o = hook::watch_hook(&read_stdin_bounded(), budget);
+        if !o.text.is_empty() {
+            eprint!("{}", o.text);
+            if !o.text.ends_with('\n') {
+                eprintln!();
+            }
+        }
+        return Ok(o.code);
+    }
+    if a.val("--for").is_some() {
+        return Err("unknown option --for (valid only with `vigil hook watch`)".into());
+    }
+    println!("{}", hook::run_for_host(event, &read_stdin_bounded(), host));
+    Ok(OK)
+}
+
 pub fn main(args: Vec<String>) -> i32 {
     let Some((cmd, rest)) = args.split_first() else {
         eprint!("{HELP}");
@@ -173,40 +246,71 @@ fn run(cmd: &str, rest: &[String]) -> Result<i32, String> {
     let st = Store::open();
     match cmd {
         "list" => {
-            let a = parse(rest, &["--session", "--since"], &["--all", "--json"])?;
+            let a = parse(
+                rest,
+                &["--session", "--since", "--project-root"],
+                &["--all", "--allow-home-root", "--verbose", "--json"],
+            )?;
             want(
                 &a,
                 0,
-                "list [--all | --since DURATION] [--session ID] [--json]",
+                "list [--all | --since DURATION] [--session ID] [--project-root PATH] [--allow-home-root] [--verbose] [--json]",
             )?;
             let ended = ops::ended_choice(a.on("--all"), a.val("--since"))?;
-            print(&a, ops::list(&st, ended, a.val("--session"))?);
+            print(&a, ops::list_with(&st, ended, &a.query_opts())?);
             Ok(OK)
         }
         "stale" => {
-            let a = parse(rest, &["--session"], &["--json"])?;
-            want(&a, 0, "stale [--session ID] [--json]")?;
-            print(&a, ops::stale(&st, a.val("--session"))?);
+            let a = parse(
+                rest,
+                &["--session", "--project-root"],
+                &["--allow-home-root", "--verbose", "--json"],
+            )?;
+            want(
+                &a,
+                0,
+                "stale [--session ID] [--project-root PATH] [--allow-home-root] [--verbose] [--json]",
+            )?;
+            print(&a, ops::stale_with(&st, &a.query_opts())?);
             Ok(OK)
         }
         "show" => {
-            let a = parse(rest, &[], &["--json"])?;
-            want(&a, 1, "show ID [--json]")?;
-            print(&a, ops::show(&st, &a.pos[0])?);
+            let a = parse(
+                rest,
+                &["--project-root"],
+                &["--allow-home-root", "--verbose", "--json"],
+            )?;
+            want(
+                &a,
+                1,
+                "show ID [--project-root PATH] [--allow-home-root] [--verbose] [--json]",
+            )?;
+            print(&a, ops::show_with(&st, &a.pos[0], &a.query_opts())?);
             Ok(OK)
         }
         "watch" => {
-            let a = parse(rest, &["--session"], &["--once"])?;
-            want(&a, 0, "watch [--session ID] [--once]")?;
+            let a = parse(
+                rest,
+                &["--session", "--project-root"],
+                &["--once", "--allow-home-root"],
+            )?;
+            want(
+                &a,
+                0,
+                "watch [--session ID] [--once] [--project-root PATH] [--allow-home-root]",
+            )?;
+            let project_root = a.validate_project_root()?;
             let session = a
                 .val("--session")
                 .map(str::to_string)
                 .or_else(|| std::env::var("CLAUDE_CODE_SESSION_ID").ok())
+                .or_else(|| std::env::var("ANTIGRAVITY_CONVERSATION_ID").ok())
                 .filter(|s| !s.is_empty());
             let o = watch::watch(
                 &st,
                 &watch::Options {
                     session,
+                    project_root,
                     once: a.on("--once"),
                     hook_budget: None,
                 },
@@ -218,38 +322,76 @@ fn run(cmd: &str, rest: &[String]) -> Result<i32, String> {
             Ok(o.code)
         }
         "expect" => {
-            let a = parse(rest, &["--by"], &["--json"])?;
+            let a = parse(
+                rest,
+                &["--by", "--project-root"],
+                &["--allow-home-root", "--json"],
+            )?;
             want(&a, 2, "expect ID DURATION [--by WHO]")?;
-            print(&a, ops::expect(&st, &a.pos[0], &a.pos[1], &a.by())?);
+            let root = a.validate_project_root()?;
+            print(
+                &a,
+                ops::expect_for(&st, &a.pos[0], &a.pos[1], &a.by(), root.as_deref())?,
+            );
             Ok(OK)
         }
         "keep" => {
-            let a = parse(rest, &["--by", "--until"], &["--json"])?;
+            let a = parse(
+                rest,
+                &["--by", "--until", "--project-root"],
+                &["--allow-home-root", "--json"],
+            )?;
             want(&a, 1, "keep ID [--until DURATION] [--by WHO]")?;
-            print(&a, ops::keep(&st, &a.pos[0], a.val("--until"), &a.by())?);
+            let root = a.validate_project_root()?;
+            print(
+                &a,
+                ops::keep_for(&st, &a.pos[0], a.val("--until"), &a.by(), root.as_deref())?,
+            );
             Ok(OK)
         }
         "snooze" => {
-            let a = parse(rest, &["--by"], &["--json"])?;
+            let a = parse(
+                rest,
+                &["--by", "--project-root"],
+                &["--allow-home-root", "--json"],
+            )?;
             want(&a, 2, "snooze ID DURATION [--by WHO]")?;
-            print(&a, ops::snooze(&st, &a.pos[0], &a.pos[1], &a.by())?);
+            let root = a.validate_project_root()?;
+            print(
+                &a,
+                ops::snooze_for(&st, &a.pos[0], &a.pos[1], &a.by(), root.as_deref())?,
+            );
             Ok(OK)
         }
         "release" => {
-            let a = parse(rest, &["--by"], &["--json"])?;
+            let a = parse(
+                rest,
+                &["--by", "--project-root"],
+                &["--allow-home-root", "--json"],
+            )?;
             want(&a, 1, "release ID [--by WHO]")?;
-            print(&a, ops::release(&st, &a.pos[0], &a.by())?);
+            let root = a.validate_project_root()?;
+            print(
+                &a,
+                ops::release_for(&st, &a.pos[0], &a.by(), root.as_deref())?,
+            );
             Ok(OK)
         }
         "kill" => {
-            let a = parse(rest, &["--by", "--reason"], &["--unowned", "--json"])?;
+            let a = parse(
+                rest,
+                &["--by", "--reason", "--project-root"],
+                &["--unowned", "--allow-home-root", "--json"],
+            )?;
             want(&a, 1, "kill ID [--reason TEXT] [--unowned] [--by WHO]")?;
-            match ops::kill(
+            let root = a.validate_project_root()?;
+            match ops::kill_for(
                 &st,
                 &a.pos[0],
                 a.val("--reason"),
                 a.on("--unowned"),
                 &a.by(),
+                root.as_deref(),
             ) {
                 Ok((ans, failed)) => {
                     print(&a, ans);
@@ -263,9 +405,14 @@ fn run(cmd: &str, rest: &[String]) -> Result<i32, String> {
             }
         }
         "scan" => {
-            let a = parse(rest, &[], &["--json"])?;
-            want(&a, 0, "scan [--json]")?;
-            let r = scan::scan(&st, store::now())?;
+            let a = parse(rest, &["--project-root"], &["--allow-home-root", "--json"])?;
+            want(
+                &a,
+                0,
+                "scan [--project-root PATH] [--allow-home-root] [--json]",
+            )?;
+            let resolved = a.validate_project_root()?;
+            let r = scan::scan_with_project(&st, store::now(), resolved.as_deref())?;
             let mut text = if r.registered.is_empty() {
                 "vigil: scan found nothing new.\n".to_string()
             } else {
@@ -290,55 +437,32 @@ fn run(cmd: &str, rest: &[String]) -> Result<i32, String> {
             );
             Ok(OK)
         }
-        "hook" => {
-            let Some(event) = rest.first() else {
-                return Err("usage: vigil hook EVENT < hook-input.json".into());
-            };
-            let read_input = || {
-                let mut input = String::new();
-                let _ = std::io::stdin()
-                    .take(4 * 1024 * 1024)
-                    .read_to_string(&mut input);
-                input
-            };
-            if event == "watch" {
-                // The hook form of the watcher (an `asyncRewake` hook): exit 2
-                // with the check-in on stderr wakes the main agent; exit 0
-                // says nothing.
-                let a = parse(&rest[1..], &["--for"], &[])?;
-                want(&a, 0, "hook watch [--for DURATION] < hook-input.json")?;
-                let budget = match a.val("--for") {
-                    Some(d) => crate::model::parse_duration(d)
-                        .filter(|s| *s > 0)
-                        .ok_or_else(|| format!("not a duration: {d:?}"))?,
-                    None => hook::HOOK_WATCH_SECS,
-                };
-                let o = hook::watch_hook(&read_input(), budget);
-                if !o.text.is_empty() {
-                    eprint!("{}", o.text);
-                    if !o.text.ends_with('\n') {
-                        eprintln!();
-                    }
-                }
-                return Ok(o.code);
-            }
-            println!("{}", hook::run(event, &read_input()));
-            Ok(OK)
-        }
+        "hook" => run_hook_cmd(rest),
         "ready" => {
-            let a = parse(rest, &[], &["--json"])?;
-            want(&a, 0, "ready [--json]")?;
-            let r = crate::ready::report(&st);
+            let a = parse(
+                rest,
+                &["--project-root"],
+                &["--allow-home-root", "--verbose", "--json"],
+            )?;
+            want(
+                &a,
+                0,
+                "ready [--project-root PATH] [--allow-home-root] [--verbose] [--json]",
+            )?;
+            let r =
+                crate::ready::report_for(&st, a.val("--project-root"), a.on("--allow-home-root"))?;
             if a.on("--json") {
                 println!("{}", r.to_json());
             } else {
                 println!(
-                    "vigil {}: {}",
+                    "vigil {}: [{}] {}",
                     env!("CARGO_PKG_VERSION"),
+                    r.get("health").and_then(Value::as_str).unwrap_or(""),
                     r.get("summary").and_then(Value::as_str).unwrap_or("")
                 );
             }
-            Ok(OK)
+            let is_ready = r.get("ready").and_then(Value::as_bool) == Some(true);
+            Ok(if is_ready { OK } else { REFUSED })
         }
         "mcp" if rest.is_empty() => Ok(mcp::serve(&mcp::server())),
         "mcp" => Err("mcp takes no arguments".into()),

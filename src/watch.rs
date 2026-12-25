@@ -23,6 +23,8 @@ pub const KEEP_RECORDS_SECS: u64 = 7 * 24 * 3600;
 
 pub struct Options {
     pub session: Option<String>,
+    /// Optional resolved project root filter (`--project-root`).
+    pub project_root: Option<String>,
     /// One round only, then report (tests and `vigil watch --once`).
     pub once: bool,
     /// Started by the hook form (`vigil hook watch`, an `asyncRewake` hook)
@@ -105,16 +107,33 @@ fn lock(st: &Store, name: &str) -> Result<Lock, String> {
     Err("vigil: cannot take the watch lock".into())
 }
 
-fn in_scope(g: &Group, scope: &Scope) -> bool {
-    scope.session.as_ref().is_none_or(|s| *s == g.session)
+fn in_scope(st: &Store, g: &Group, scope: &Scope) -> bool {
+    if scope.session.as_ref().is_some_and(|s| *s != g.session) {
+        return false;
+    }
+    if let Some(root) = &scope.project_root {
+        return detect::group_in_project(st, g, root);
+    }
+    true
 }
 
 /// Section 9: groups whose session ended an hour ago, still running and not
 /// kept, are killed (announced). Unmarked groups are never in the list.
 pub fn rule_kills(st: &Store, now: u64) -> (Vec<String>, bool) {
+    rule_kills_scoped(st, &Scope::default(), now)
+}
+
+/// Scoped variant of [`rule_kills`]: enforces `scope.project_root` and
+/// `scope.session` so watching one repository never kills processes in another.
+pub fn rule_kills_scoped(st: &Store, scope: &Scope, now: u64) -> (Vec<String>, bool) {
     let mut texts = Vec::new();
     let mut failed = false;
-    for (g, mins) in detect::session_ended_due(st, now) {
+    for (g, mins) in detect::session_ended_due_scoped(
+        st,
+        scope.session.as_deref(),
+        scope.project_root.as_deref(),
+        now,
+    ) {
         let reason = format!(
             "its session {} ended {} ago and no session claimed it",
             detect::short(&g.session),
@@ -274,7 +293,10 @@ pub fn prune_if_due(st: &Store, now: u64) {
 fn watched(st: &Store, scope: &Scope, snap: &crate::procs::Snapshot, now: u64) -> (Vec<i32>, bool) {
     let mut pids = Vec::new();
     let mut monitors = false;
-    for g in Group::all(st).into_iter().filter(|g| in_scope(g, scope)) {
+    for g in Group::all(st)
+        .into_iter()
+        .filter(|g| in_scope(st, g, scope))
+    {
         if g.kind == "monitor" {
             monitors |= g.finished.is_empty() && (g.expires == 0 || now < g.expires);
             continue;
@@ -321,7 +343,12 @@ pub fn findings_checked(
     if !idle {
         return found;
     }
-    match crate::scan::scan_in(st, now, scope.session.as_deref()) {
+    let scan_res = if scope.project_root.is_some() {
+        crate::scan::scan_with_project(st, now, scope.project_root.as_deref())
+    } else {
+        crate::scan::scan_in(st, now, scope.session.as_deref())
+    };
+    match scan_res {
         Ok(r) if !r.registered.is_empty() => detect::findings(st, scope, Some(snap), now),
         _ => found,
     }
@@ -344,11 +371,11 @@ fn running_unkept(
 ) -> Vec<String> {
     let mut ids: Vec<String> = Group::all(st)
         .into_iter()
-        .filter(|g| in_scope(g, scope) && g.kind == "shell" && g.pgid != 0)
+        .filter(|g| in_scope(st, g, scope) && g.kind == "shell" && g.pgid != 0)
         .filter(|g| Activity::load(st, &g.id).gone_at == 0)
         .filter(|g| !activity::live_members(g, snap).is_empty())
-        .filter(|g| !crate::model::Decision::load(st, &g.id).kept(now))
-        .map(|g| format!("{} \"{}\"", g.id, g.purpose))
+        .filter(|g| crate::model::Decision::load_checked(st, &g.id).is_ok_and(|d| !d.kept(now)))
+        .map(|g| format!("{} \"{}\"", g.id, evidence::defang(&g.purpose)))
         .collect();
     ids.sort();
     ids
@@ -392,9 +419,14 @@ pub fn watch(st: &Store, opts: &Options) -> Outcome {
     };
     let scope = Scope {
         session: opts.session.clone(),
+        project_root: opts.project_root.clone(),
         include_told: false,
     };
-    let name = opts.session.clone().unwrap_or_else(|| "all".into());
+    let name = match (&opts.session, &opts.project_root) {
+        (Some(s), _) => s.clone(),
+        (None, Some(root)) => format!("proj-{}", crate::model::argv_hash(&[root.clone()])),
+        (None, None) => "all".into(),
+    };
     let _lock = match lock(st, &name) {
         Ok(l) => l,
         // One watcher per session: in hook form, every later hook call
@@ -416,7 +448,12 @@ pub fn watch(st: &Store, opts: &Options) -> Outcome {
         if let Some(s) = &opts.session {
             crate::hook::settle_pending(st, s, now);
         }
-        let snap = match detect::sample_all(st, now) {
+        let snap = match detect::sample_for_scope(
+            st,
+            opts.session.as_deref(),
+            opts.project_root.as_deref(),
+            now,
+        ) {
             Ok(s) => s,
             Err(e) => {
                 return out(
@@ -425,7 +462,7 @@ pub fn watch(st: &Store, opts: &Options) -> Outcome {
                 )
             }
         };
-        let (kills, failed) = rule_kills(st, now);
+        let (kills, failed) = rule_kills_scoped(st, &scope, now);
         killed.extend(kills);
         let found: Vec<detect::Finding> = findings_checked(st, &scope, &snap, now)
             .into_iter()

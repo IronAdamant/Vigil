@@ -1403,6 +1403,31 @@ pub fn signal(pid: i32, _sig: i32) -> io::Result<()> {
     }
 }
 
+/// Process groups belonging to this process or any live ancestor: on Windows
+/// a group is a console, so signalling one of these would kill the caller's
+/// own parent shell, test runner, or host terminal.
+fn protected_pgids(t: &Table, me: i32) -> HashSet<i32> {
+    let mut seen = HashSet::new();
+    let mut pgids = HashSet::new();
+    let mut cur = me;
+    for _ in 0..32 {
+        if !seen.insert(cur) {
+            break;
+        }
+        let Some(r) = t.rows.get(&cur) else {
+            break;
+        };
+        if r.pgid > 0 {
+            pgids.insert(r.pgid);
+        }
+        if r.ppid <= 1 {
+            break;
+        }
+        cur = r.ppid;
+    }
+    pgids
+}
+
 /// End every process of this user in the group, looking again for members
 /// started meanwhile. The console host is not a member and is left to end
 /// by itself.
@@ -1419,6 +1444,12 @@ pub fn signal_group(pgid: i32, sig: i32) -> io::Result<()> {
     let mut last = None;
     for _ in 0..3 {
         let t = table(true)?;
+        if protected_pgids(&t, me).contains(&pgid) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "refusing to signal own or ancestor process group",
+            ));
+        }
         let members: Vec<i32> = t
             .rows
             .values()

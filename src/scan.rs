@@ -43,7 +43,7 @@ fn command_of(leader: Option<&ProcInfo>, ps: &[&ProcInfo]) -> (String, String) {
     }
 }
 
-/// The group is Vigil's own watcher, a Claude process, or Vigil itself.
+/// The group is Vigil's own watcher, a host agent process, or Vigil itself.
 fn excluded(ps: &[&ProcInfo]) -> bool {
     // This process and what started it: the shell of the call that runs
     // the scan is not a task to find.
@@ -56,7 +56,7 @@ fn excluded(ps: &[&ProcInfo]) -> bool {
     }
     ps.iter().any(|p| {
         own.contains(&p.pid)
-            || procs::is_claude(p)
+            || procs::is_host_agent(p)
             || sys::argv(p.pid).is_some_and(|a| {
                 // The arguments themselves first: read as a shell line, a
                 // Windows path loses its backslashes.
@@ -127,11 +127,30 @@ pub fn scan(st: &Store, now: u64) -> Result<Report, String> {
     scan_in(st, now, None)
 }
 
+/// Like [`scan`], optionally including a validated `project_root` in the
+/// candidate folders scanned for unmarked leftovers.
+pub fn scan_with_project(
+    st: &Store,
+    now: u64,
+    project_root: Option<&str>,
+) -> Result<Report, String> {
+    scan_inner(st, now, None, project_root)
+}
+
 /// A scan limited to one session's task files (the watcher's rescan before
 /// it reports something idle; adversarial run, 6 Dec: an unscoped rescan
 /// registered other sessions' tasks). With a session, unmarked groups are
 /// not looked for.
 pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, String> {
+    scan_inner(st, now, session, None)
+}
+
+fn scan_inner(
+    st: &Store,
+    now: u64,
+    session: Option<&str>,
+    extra_project: Option<&str>,
+) -> Result<Report, String> {
     let snap = Snapshot::take().map_err(|e| format!("vigil: cannot read processes: {e}"))?;
     let mut rep = Report::default();
     let mut known = known_pgids(st);
@@ -277,6 +296,9 @@ pub fn scan_in(st: &Store, now: u64, session: Option<&str>) -> Result<Report, St
 
     // 2. Unmarked: orphaned groups inside a folder an agent session worked in.
     let mut projects: BTreeSet<String> = BTreeSet::new();
+    if let Some(p) = extra_project.filter(|p| !p.is_empty()) {
+        projects.insert(p.to_string());
+    }
     for s in Session::all(st) {
         if !s.project.is_empty() {
             projects.insert(s.project);

@@ -140,22 +140,22 @@ Optional auto-started watcher (`asyncRewake` hook form -- merge into `PostToolUs
 
 ### Antigravity (AGY) Hooks & MCP Setup
 
-Vigil automatically detects AGY's camelCase protojson hook payloads (`conversationId`, `hookEventName`, `toolCall`) with no wrapper or flag. Add this block to your AGY `hooks.json` (in a plugin bundle alongside `plugin.json`, or user hooks config):
+Vigil tracks Antigravity (AGY) sessions natively (`host: "agy"`, generalized host PID tracking, multi-workspace git-root selection that skips `$HOME`, and `subagentId` attribution). Use `--host agy` (or rely on automatic camelCase protojson detection for `conversationId`, `hookEventName`, `workspacePaths`, `subagentId`, `toolCall`):
 
 ```json
 {
   "vigil": {
     "SessionStart": [
-      { "type": "command", "command": "vigil hook session-start", "timeout": 15 }
+      { "type": "command", "command": "vigil hook --host agy session-start", "timeout": 15 }
     ],
     "PreInvocation": [
-      { "type": "command", "command": "vigil hook pre-invocation", "timeout": 15 }
+      { "type": "command", "command": "vigil hook --host agy pre-invocation", "timeout": 15 }
     ],
     "PreToolUse": [
       {
         "matcher": "run_command",
         "hooks": [
-          { "type": "command", "command": "vigil hook pre-tool", "timeout": 10 }
+          { "type": "command", "command": "vigil hook --host agy pre-tool", "timeout": 10 }
         ]
       }
     ],
@@ -163,12 +163,12 @@ Vigil automatically detects AGY's camelCase protojson hook payloads (`conversati
       {
         "matcher": "run_command",
         "hooks": [
-          { "type": "command", "command": "vigil hook post-tool", "timeout": 10 }
+          { "type": "command", "command": "vigil hook --host agy post-tool", "timeout": 10 }
         ]
       }
     ],
     "Stop": [
-      { "type": "command", "command": "vigil hook stop", "timeout": 15 }
+      { "type": "command", "command": "vigil hook --host agy stop", "timeout": 15 }
     ]
   }
 }
@@ -198,24 +198,30 @@ Direct MCP entry (omit when fronted by Mem-Harness):
 { "mcpServers": { "vigil": { "command": "vigil-mcp" } } }
 ```
 
-Tools (8): `vigil_list`, `vigil_stale`, `vigil_show`, `vigil_expect`, `vigil_keep`, `vigil_snooze`, `vigil_release`, `vigil_kill`. (`watch` runs as a background process, not an MCP tool.)
+Tools (8): `vigil_list`, `vigil_stale`, `vigil_show`, `vigil_expect`, `vigil_keep`, `vigil_snooze`, `vigil_release`, `vigil_kill`. (`watch` runs as a background process, not an MCP tool.) All 8 tools accept optional `project_root` (resolving nearest `.git` root; refusing `$HOME`/filesystem roots unless `allow_home_root: true`), and read tools return compact `<= 3 KB` output by default (`verbose: true` for full evidence blocks and untruncated lists).
 
 CLI commands:
 
 ```text
-vigil list [--all | --since DURATION] [--session ID] [--json]
-vigil stale [--session ID] [--json]
-vigil show ID [--json]
-vigil watch [--session ID] [--once]
-vigil expect ID [+]DURATION   vigil keep ID [--until DURATION]
-vigil snooze ID DURATION      vigil release ID
-vigil kill ID [--reason TEXT] [--unowned] [--json]
-vigil scan [--json]           vigil hook EVENT       vigil ready [--json]
-vigil hook watch [--for DURATION]
+vigil list [--all | --since DURATION] [--session ID] [--project-root PATH] [--allow-home-root] [--verbose] [--json]
+vigil stale [--session ID] [--project-root PATH] [--allow-home-root] [--verbose] [--json]
+vigil show ID [--project-root PATH] [--allow-home-root] [--verbose] [--json]
+vigil watch [--session ID] [--once] [--project-root PATH] [--allow-home-root]
+vigil expect ID [+]DURATION [--project-root PATH] [--allow-home-root]
+vigil keep ID [--until DURATION] [--project-root PATH] [--allow-home-root]
+vigil snooze ID DURATION [--project-root PATH] [--allow-home-root]
+vigil release ID [--project-root PATH] [--allow-home-root]
+vigil kill ID [--reason TEXT] [--unowned] [--project-root PATH] [--allow-home-root] [--json]
+vigil scan [--project-root PATH] [--allow-home-root] [--json]
+vigil hook [--host agy|claude|generic] EVENT
+vigil hook [--host agy|claude|generic] watch [--for DURATION]
+vigil ready [--project-root PATH] [--allow-home-root] [--verbose] [--json]
 vigil mcp
 ```
 
-Each decision (`expect`, `keep`, `snooze`, `release`, `kill`) accepts `--by WHO` (defaults to `main` inside Claude Code, else `user`).
+`vigil ready --json` emits the suite-wide 5-state `health` field (`UNINDEXED | INDEXING | READY_EMPTY | READY | ERROR`) alongside `tool`, `version`, `ready`, `state`, `live_groups`, `live_sessions`, `sessions_by_host`, `summary`, and `fix`.
+
+Each decision (`expect`, `keep`, `snooze`, `release`, `kill`) accepts `--by WHO` (defaults to `main` inside Claude Code or AGY, else `user`).
 
 Example check-in:
 

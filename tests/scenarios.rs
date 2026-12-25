@@ -94,6 +94,11 @@ impl Env {
             .env("CLAUDE_PID", std::process::id().to_string())
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("ANTIGRAVITY_AGENT")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("AGY_PID")
+            .env_remove("ANTIGRAVITY_PID")
+            .env_remove("VIGIL_HOST_PID")
             // Claude Code's settings are this scenario's own (empty unless
             // it writes them): the machine's must not decide whether the
             // hook form is installed.
@@ -390,8 +395,13 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
+        let my_pgid = vigil::sys::info(std::process::id() as i32)
+            .map(|p| p.pgid)
+            .unwrap_or(0);
         for g in &self.pgids {
-            let _ = vigil::sys::signal_group(*g, vigil::sys::SIGKILL);
+            if *g > 1 && *g != my_pgid {
+                let _ = vigil::sys::signal_group(*g, vigil::sys::SIGKILL);
+            }
         }
     }
 }
@@ -904,7 +914,7 @@ fn a_claude_process_is_never_killed() {
     e.samples(1);
     let (code, _, err) = e.vigil(&["kill", "tdecoy", "--unowned"]);
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("Claude Code"), "{err}");
+    assert!(err.contains("host agent"), "{err}");
     assert!(alive(c.id() as i32));
     reap(c);
 }

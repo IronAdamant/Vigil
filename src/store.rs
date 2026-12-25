@@ -80,22 +80,36 @@ impl Store {
         Ok(self.root.join(dir).join(format!("{name}.json")))
     }
 
-    pub fn read(&self, dir: &str, name: &str) -> Option<Value> {
-        let p = self.path(dir, name).ok()?;
-        let mut text = None;
-        for _ in 0..5 {
+    /// Read and parse `dir/<name>.json`, distinguishing a missing file
+    /// (`Ok(None)`) from I/O, UTF-8, or JSON parse errors (`Err(msg)`).
+    pub fn read_checked(&self, dir: &str, name: &str) -> Result<Option<Value>, String> {
+        let p = self
+            .path(dir, name)
+            .map_err(|e| format!("{dir}/{name}.json: {e}"))?;
+        let mut last_err = None;
+        for _ in 0..10 {
             match fs::read_to_string(&p) {
                 Ok(s) => {
-                    text = Some(s);
-                    break;
+                    return json::parse(&s)
+                        .map(Some)
+                        .map_err(|e| format!("{dir}/{name}.json: corrupt JSON ({e})"));
                 }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
                 Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    last_err = Some(e);
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                Err(_) => break,
+                Err(e) => return Err(format!("{dir}/{name}.json: {e}")),
             }
         }
-        json::parse(&text?).ok()
+        Err(format!(
+            "{dir}/{name}.json: {}",
+            last_err.map_or_else(|| "read failed".to_string(), |e| e.to_string())
+        ))
+    }
+
+    pub fn read(&self, dir: &str, name: &str) -> Option<Value> {
+        self.read_checked(dir, name).ok().flatten()
     }
 
     pub fn write(&self, dir: &str, name: &str, v: &Value) -> io::Result<()> {
@@ -103,29 +117,37 @@ impl Store {
         write_atomic(&p, v.to_json().as_bytes())
     }
 
-    /// Write the record only if there is none yet: `Ok(true)` when this
-    /// call made it, `Ok(false)` when it was already there. Two writers
-    /// racing for one record (the hook form's watcher and the Stop hook start
-    /// together) get one `true` between them.
+    /// Write the record atomically only if there is none yet: `Ok(true)` when
+    /// this call made it, `Ok(false)` when it was already there. Uses the
+    /// per-record lock plus temp-file rename so concurrent readers never
+    /// observe a partial or truncated JSON file and racing writers get one
+    /// `true` between them.
     pub fn create(&self, dir: &str, name: &str, v: &Value) -> io::Result<bool> {
-        use std::io::Write;
         let p = self.path(dir, name)?;
-        if let Some(d) = p.parent() {
-            fs::create_dir_all(d)?;
-        }
-        match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
-            Ok(mut f) => {
-                f.write_all(v.to_json().as_bytes())?;
+        let bytes = v.to_json().into_bytes();
+        self.with_lock(dir, name, || match fs::symlink_metadata(&p) {
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                write_atomic(&p, &bytes)?;
                 Ok(true)
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e),
-        }
+        })?
     }
 
     pub fn remove(&self, dir: &str, name: &str) {
-        if let Ok(p) = self.path(dir, name) {
-            let _ = fs::remove_file(p);
+        let Ok(p) = self.path(dir, name) else {
+            return;
+        };
+        for _ in 0..10 {
+            match fs::remove_file(&p) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
         }
     }
 
@@ -152,18 +174,29 @@ impl Store {
 
     /// Run `f` while holding an exclusive per-record lock file so concurrent
     /// read-modify-write calls do not lose updates. Reclaims locks older than
-    /// 10 seconds so a crashed caller never deadlocks.
-    pub fn with_lock<T>(&self, dir: &str, name: &str, f: impl FnOnce() -> T) -> T {
-        let Ok(base) = self.path(dir, name) else {
-            return f();
-        };
+    /// 10 seconds so a crashed caller never deadlocks. Returns
+    /// `Err(TimedOut)` if the lock cannot be acquired, never running `f`
+    /// unlocked.
+    pub fn with_lock<T>(&self, dir: &str, name: &str, f: impl FnOnce() -> T) -> io::Result<T> {
+        self.with_lock_timeout(dir, name, std::time::Duration::from_secs(10), f)
+    }
+
+    /// Like [`Store::with_lock`] with a caller-specified acquisition deadline.
+    pub fn with_lock_timeout<T>(
+        &self,
+        dir: &str,
+        name: &str,
+        timeout: std::time::Duration,
+        f: impl FnOnce() -> T,
+    ) -> io::Result<T> {
+        let base = self.path(dir, name)?;
         if let Some(parent) = base.parent() {
-            let _ = fs::create_dir_all(parent);
+            fs::create_dir_all(parent)?;
         }
         let lock_path = base.with_extension("lock");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut held = false;
-        while std::time::Instant::now() < deadline {
+        let stale_age = std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
             match fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -171,47 +204,56 @@ impl Store {
             {
                 Ok(file) => {
                     drop(file);
-                    held = true;
                     break;
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     if fs::metadata(&lock_path)
                         .and_then(|m| m.modified())
                         .and_then(|t| t.elapsed().map_err(io::Error::other))
-                        .is_ok_and(|age| age > std::time::Duration::from_secs(10))
+                        .is_ok_and(|age| age > stale_age)
                     {
                         let _ = fs::remove_file(&lock_path);
                         continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("timed out waiting for lock {}", lock_path.display()),
+                        ));
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
                 Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
                     // Windows returns ERROR_ACCESS_DENIED (5) while a just-unlinked
                     // lock file is still delete-pending in NTFS.
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("timed out waiting for lock {}", lock_path.display()),
+                        ));
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
-                Err(_) => break,
+                Err(e) => return Err(e),
             }
         }
-        struct Guard(Option<PathBuf>);
+        struct Guard(PathBuf);
         impl Drop for Guard {
             fn drop(&mut self) {
-                if let Some(p) = &self.0 {
-                    for _ in 0..5 {
-                        match fs::remove_file(p) {
-                            Ok(()) => break,
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
-                                std::thread::sleep(std::time::Duration::from_millis(2));
-                            }
-                            Err(_) => break,
+                for _ in 0..20 {
+                    match fs::remove_file(&self.0) {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                        Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
                         }
+                        Err(_) => break,
                     }
                 }
             }
         }
-        let _guard = Guard(held.then_some(lock_path));
-        f()
+        let _guard = Guard(lock_path);
+        Ok(f())
     }
 }
 

@@ -350,3 +350,11 @@ fn a_file_deleted_while_open_is_unlinked() {
     child.wait().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn signal_group_refuses_own_console_group() {
+    let me = sys::info(std::process::id() as i32).expect("own process info");
+    let err = sys::signal_group(me.pgid, sys::SIGKILL)
+        .expect_err("must never terminate own/host console group");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+}

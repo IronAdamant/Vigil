@@ -127,6 +127,11 @@ impl Env {
             .env("CLAUDE_PID", std::process::id().to_string())
             .env_remove("CLAUDECODE")
             .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("ANTIGRAVITY_AGENT")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("AGY_PID")
+            .env_remove("ANTIGRAVITY_PID")
+            .env_remove("VIGIL_HOST_PID")
             // Claude Code's settings are this scenario's own (empty unless
             // it writes them): the machine's must not decide whether the
             // hook form is installed.
@@ -399,7 +404,11 @@ impl Env {
 impl Drop for Env {
     fn drop(&mut self) {
         // Only this scenario's groups: a scan also registers the tasks of
-        // the scenarios running beside this one, which it must never touch.
+        // the scenarios running beside this one, which it must never touch,
+        // and never this test process's own console group.
+        let my_pgid = vigil::sys::info(std::process::id() as i32)
+            .map(|p| p.pgid)
+            .unwrap_or(0);
         let mut pgids = self.pgids.clone();
         pgids.extend(
             Group::all(&self.store())
@@ -408,7 +417,7 @@ impl Drop for Env {
                 .map(|g| g.pgid),
         );
         for g in pgids {
-            if g > 4 {
+            if g > 4 && g != my_pgid {
                 let _ = vigil::sys::signal_group(g, vigil::sys::SIGKILL);
             }
         }
@@ -747,7 +756,15 @@ fn detached_children_are_registered_and_killable() {
     let post = format!("{rest},\"tool_response\":{{\"stdout\":\"\"}}");
     e.hook("post-tool", &e.base_json("PostToolUse", &post));
     let st = e.store();
-    let g = Group::all(&st)
+    let my_pgid = vigil::sys::info(std::process::id() as i32)
+        .map(|p| p.pgid)
+        .unwrap_or(0);
+    let all = Group::all(&st);
+    assert!(
+        !all.iter().any(|g| g.pgid == my_pgid),
+        "host console pgid {my_pgid} was falsely registered as detached: {all:?}"
+    );
+    let g = all
         .into_iter()
         .find(|g| g.class == "detached")
         .unwrap_or_else(|| panic!("not registered: {:?}", Group::all(&st)));
@@ -904,7 +921,7 @@ fn a_claude_process_is_never_killed() {
     let child = stall_pid(&e.resolved("tdecoy"));
     let (code, _, err) = e.vigil(&["kill", "tdecoy", "--unowned"]);
     assert_eq!(code, 1, "{err}");
-    assert!(err.contains("Claude Code"), "{err}");
+    assert!(err.contains("host agent"), "{err}");
     assert!(alive(child));
     reap(c);
 }
@@ -1004,7 +1021,15 @@ fn a_background_detach_into_another_folder_is_found() {
     let read = ",\"tool_name\":\"Read\",\"tool_use_id\":\"tu-r\",\"tool_input\":{\"file_path\":\"/x\"},\"tool_response\":{}";
     e.hook("post-tool", &e.base_json("PostToolUse", read));
     let st = e.store();
-    let g = Group::all(&st)
+    let my_pgid = vigil::sys::info(std::process::id() as i32)
+        .map(|p| p.pgid)
+        .unwrap_or(0);
+    let all = Group::all(&st);
+    assert!(
+        !all.iter().any(|g| g.pgid == my_pgid),
+        "host console pgid {my_pgid} was falsely registered as detached: {all:?}"
+    );
+    let g = all
         .into_iter()
         .find(|g| g.class == "detached")
         .unwrap_or_else(|| panic!("not registered: {:?}", Group::all(&st)));
@@ -1206,7 +1231,15 @@ fn a_leftover_of_a_plain_looking_call_is_registered() {
     let post = format!("{rest},\"tool_response\":{{\"stdout\":\"\"}}");
     e.hook("post-tool", &e.base_json("PostToolUse", &post));
     let st = e.store();
-    let g = Group::all(&st)
+    let my_pgid = vigil::sys::info(std::process::id() as i32)
+        .map(|p| p.pgid)
+        .unwrap_or(0);
+    let all = Group::all(&st);
+    assert!(
+        !all.iter().any(|g| g.pgid == my_pgid),
+        "host console pgid {my_pgid} was falsely registered as detached: {all:?}"
+    );
+    let g = all
         .into_iter()
         .find(|g| g.class == "detached")
         .unwrap_or_else(|| panic!("not registered: {:?}", Group::all(&st)));

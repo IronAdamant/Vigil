@@ -12,6 +12,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 /// Longest accepted input line, in bytes.
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
 
+/// Maximum prefix bytes kept while draining an oversized MCP line so a primitive
+/// top-level `"id"` can still be echoed in the `-32600` error reply (`C2-CB-1`).
+const MAX_ID_PREFIX_BYTES: usize = 8 * 1024;
+
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub struct Server {
@@ -42,11 +46,119 @@ pub fn server() -> Server {
 enum Next {
     Eof,
     Data(Vec<u8>),
-    TooLong,
+    TooLong(Option<Value>),
+}
+
+/// Extract a primitive top-level `"id"` (string or finite number, NEVER an
+/// object/array/bool/null) from a truncated JSON-RPC prefix without recursion.
+fn extract_top_level_primitive_id(raw: &[u8]) -> Option<Value> {
+    let b = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(raw);
+    let skip_ws = |i: &mut usize| {
+        while matches!(b.get(*i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            *i += 1;
+        }
+    };
+    let scan_str = |mut i: usize| -> Option<usize> {
+        if b.get(i) != Some(&b'"') {
+            return None;
+        }
+        i += 1;
+        while i < b.len() {
+            match b[i] {
+                b'"' => return Some(i + 1),
+                b'\\' => i += 2,
+                _ => i += 1,
+            }
+        }
+        None
+    };
+
+    let mut i = 0usize;
+    skip_ws(&mut i);
+    if b.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_ws(&mut i);
+        if b.get(i) != Some(&b'"') {
+            return None;
+        }
+        let key_end = scan_str(i)?;
+        let key_raw = &b[i..key_end];
+        let is_id_key = key_raw == b"\"id\""
+            || (key_raw.len() <= 64
+                && key_raw.contains(&b'\\')
+                && std::str::from_utf8(key_raw)
+                    .ok()
+                    .and_then(|s| json::parse(s).ok())
+                    .is_some_and(|v| matches!(v, Value::String(ref k) if k == "id")));
+        i = key_end;
+        skip_ws(&mut i);
+        if b.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let first = *b.get(i)?;
+        if is_id_key {
+            if first == b'"' {
+                let end = scan_str(i)?;
+                let mut after = end;
+                skip_ws(&mut after);
+                if after < b.len() && !matches!(b[after], b',' | b'}') {
+                    return None;
+                }
+                let s = std::str::from_utf8(&b[i..end]).ok()?;
+                let val = json::parse(s).ok()?;
+                return matches!(val, Value::String(_)).then_some(val);
+            }
+            if first == b'-' || first.is_ascii_digit() {
+                let start = i;
+                while i < b.len()
+                    && (b[i].is_ascii_digit() || matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E'))
+                {
+                    i += 1;
+                }
+                if i >= b.len() || !matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}') {
+                    return None;
+                }
+                let s = std::str::from_utf8(&b[start..i]).ok()?;
+                let val = json::parse(s).ok()?;
+                return match val {
+                    Value::Number(ref n) if n.parse::<f64>().is_ok_and(f64::is_finite) => Some(val),
+                    _ => None,
+                };
+            }
+            return None;
+        }
+        let mut depth = 0usize;
+        loop {
+            match *b.get(i)? {
+                b'"' => i = scan_str(i)?,
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' if depth > 0 => {
+                    depth -= 1;
+                    i += 1;
+                }
+                b',' | b'}' if depth == 0 => break,
+                b']' if depth == 0 => return None,
+                _ => i += 1,
+            }
+        }
+        if b[i] == b'}' {
+            return None;
+        }
+        i += 1;
+    }
 }
 
 fn read_line(r: &mut impl BufRead) -> std::io::Result<Next> {
     let mut buf: Vec<u8> = Vec::new();
+    let mut prefix: Vec<u8> = Vec::new();
     let mut too_long = false;
     loop {
         let chunk = r.fill_buf()?;
@@ -54,27 +166,38 @@ fn read_line(r: &mut impl BufRead) -> std::io::Result<Next> {
             return Ok(if buf.is_empty() && !too_long {
                 Next::Eof
             } else if too_long {
-                Next::TooLong
+                Next::TooLong(extract_top_level_primitive_id(&prefix))
             } else {
                 Next::Data(buf)
             });
         }
-        let (take, done) = match chunk.iter().position(|b| *b == b'\n') {
+        let nl = chunk.iter().position(|b| *b == b'\n');
+        let (take, done) = match nl {
             Some(i) => (i + 1, true),
             None => (chunk.len(), false),
         };
+        let content_len = nl.unwrap_or(take);
         if !too_long {
             if buf.len() + take > MAX_LINE + 1 {
                 too_long = true;
+                let keep = buf.len().min(MAX_ID_PREFIX_BYTES);
+                prefix.extend_from_slice(&buf[..keep]);
+                if prefix.len() < MAX_ID_PREFIX_BYTES {
+                    let need = (MAX_ID_PREFIX_BYTES - prefix.len()).min(content_len);
+                    prefix.extend_from_slice(&chunk[..need]);
+                }
                 buf.clear();
             } else {
                 buf.extend_from_slice(&chunk[..take]);
             }
+        } else if prefix.len() < MAX_ID_PREFIX_BYTES {
+            let need = (MAX_ID_PREFIX_BYTES - prefix.len()).min(content_len);
+            prefix.extend_from_slice(&chunk[..need]);
         }
         r.consume(take);
         if done {
             if too_long {
-                return Ok(Next::TooLong);
+                return Ok(Next::TooLong(extract_top_level_primitive_id(&prefix)));
             }
             while matches!(buf.last(), Some(b'\n' | b'\r')) {
                 buf.pop();
@@ -92,8 +215,8 @@ pub fn serve(server: &Server) -> i32 {
     loop {
         let reply = match read_line(&mut input) {
             Ok(Next::Eof) => return 0,
-            Ok(Next::TooLong) => Some(rpc_error(
-                &Value::Null,
+            Ok(Next::TooLong(id)) => Some(rpc_error(
+                &id.unwrap_or(Value::Null),
                 -32600,
                 &format!("line longer than {MAX_LINE} bytes"),
             )),
@@ -256,13 +379,41 @@ fn call(server: &Server, params: Option<&Value>) -> Result<Value, (i64, String)>
             Err(_) => Err("internal error: the tool panicked; nothing was reported as done".into()),
         }
     });
-    Ok(tool_result(outcome))
+    let read_only = server.read_only.contains(&tool.name);
+    Ok(tool_result(outcome, read_only))
 }
 
-fn tool_result(outcome: Result<Value, String>) -> Value {
+/// Defang every string leaf in `v` before JSON serialization so `stored-data`
+/// neutralizations (`stored\-data`) are properly JSON-escaped (`stored\\-data`)
+/// and valid JSON syntax is preserved inside `<stored-data>` envelopes.
+fn defang_value(v: Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(crate::evidence::defang(&s)),
+        Value::Array(items) => Value::Array(items.into_iter().map(defang_value).collect()),
+        Value::Object(pairs) => Value::Object(
+            pairs
+                .into_iter()
+                .map(|(k, val)| (k, defang_value(val)))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn tool_result(outcome: Result<Value, String>, read_only: bool) -> Value {
     let (text, is_error) = match outcome {
-        Ok(v) => (v.to_json(), false),
-        Err(e) => (e, true),
+        Ok(v) => {
+            let serialized = defang_value(v).to_json();
+            let text = if read_only {
+                crate::velum::fence::fence_stored_data(
+                    &crate::velum::fence::defang_prompt_sentinels(&serialized),
+                )
+            } else {
+                serialized
+            };
+            (text, false)
+        }
+        Err(e) => (crate::evidence::defang(&e), true),
     };
     Value::obj(vec![
         (
@@ -310,7 +461,7 @@ mod tests {
         let mut data = vec![b'x'; MAX_LINE + 10];
         data.extend_from_slice(b"\n{}\n");
         let mut r = Cursor::new(data);
-        assert!(matches!(read_line(&mut r).unwrap(), Next::TooLong));
+        assert!(matches!(read_line(&mut r).unwrap(), Next::TooLong(None)));
         assert!(matches!(read_line(&mut r).unwrap(), Next::Data(b) if b == b"{}"));
         assert!(matches!(read_line(&mut r).unwrap(), Next::Eof));
     }

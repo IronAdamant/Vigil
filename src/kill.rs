@@ -63,6 +63,72 @@ fn refuse(id: &str, why: String) -> Result<Report, String> {
     Err(format!("vigil: not killed {id}: {why}"))
 }
 
+/// True if `meta` is a symlink or (on Windows) a reparse point (junction/symlink).
+pub(crate) fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// True if any path segment names `.git` or `.sigillum` (case-insensitive,
+/// stripping NTFS trailing dots and spaces so `.git.` / `.SIGILLUM ` are caught).
+pub(crate) fn has_protected_segment(path: &str) -> bool {
+    let stripped = crate::root::strip_verbatim(path);
+    stripped.split(['\\', '/']).any(|raw| {
+        let seg = raw
+            .split(':')
+            .next()
+            .unwrap_or(raw)
+            .trim_end_matches(['.', ' ']);
+        seg.eq_ignore_ascii_case(".git") || seg.eq_ignore_ascii_case(".sigillum")
+    })
+}
+
+/// Validate that `path` is a safe regular file target for appending a kill
+/// notice: rejects empty/NUL paths, Windows device paths, NTFS ADS, `.git` and
+/// `.sigillum` path segments, symlinks/reparse points on the leaf OR any
+/// ancestor, and non-regular files.
+pub fn safe_kill_notice_target(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    if crate::velum::root::is_windows_device_path(trimmed)
+        || crate::root::has_ntfs_ads(trimmed)
+        || has_protected_segment(trimmed)
+    {
+        return false;
+    }
+    let p = std::path::Path::new(trimmed);
+    let Ok(leaf_meta) = std::fs::symlink_metadata(p) else {
+        return false;
+    };
+    if is_symlink_or_reparse(&leaf_meta) || !leaf_meta.file_type().is_file() {
+        return false;
+    }
+    for anc in p.ancestors().skip(1) {
+        if anc.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(anc) else {
+            return false;
+        };
+        if is_symlink_or_reparse(&meta) {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn kill(st: &Store, req: &Request) -> Result<Report, String> {
     let Some(g) = Group::load(st, req.id) else {
         return Err(format!("vigil: no watched group {}", req.id));
@@ -74,9 +140,17 @@ pub fn kill(st: &Store, req: &Request) -> Result<Report, String> {
         );
     }
     let now = store::now();
-    let dec = Decision::load(st, &g.id);
-    if dec.kept(now) && req.by.starts_with("rule") {
-        return refuse(req.id, "it is kept".into());
+    match Decision::load_checked(st, &g.id) {
+        Ok(dec) if dec.kept(now) && req.by.starts_with("rule") => {
+            return refuse(req.id, "it is kept".into());
+        }
+        Err(e) if req.by.starts_with("rule") => {
+            return refuse(
+                req.id,
+                format!("corrupt decision record ({e}); refusing automatic kill"),
+            );
+        }
+        _ => {}
     }
     let snap = Snapshot::take().map_err(|e| format!("vigil: cannot read processes: {e}"))?;
     let members: Vec<sys::ProcInfo> = activity::live_members(&g, &snap)
@@ -110,14 +184,19 @@ pub fn kill(st: &Store, req: &Request) -> Result<Report, String> {
     if g.pgid == my_pgid {
         return refuse(req.id, "it is Vigil's own process group".into());
     }
+    let ancestors = snap.ancestors(me);
     for p in &members {
         if p.uid != snap.uid {
             return refuse(req.id, format!("pid {} belongs to another user", p.pid));
         }
-        if p.pid == me || procs::is_claude(p) {
+        if p.pid == me
+            || ancestors.iter().any(|a| a.pid == p.pid)
+            || procs::is_host_agent(p)
+            || procs::is_vigil(p)
+        {
             return refuse(
                 req.id,
-                format!("pid {} is a Claude Code or Vigil process", p.pid),
+                format!("pid {} is a host agent or Vigil process", p.pid),
             );
         }
     }
@@ -152,45 +231,60 @@ pub fn kill(st: &Store, req: &Request) -> Result<Report, String> {
         }
     }
 
-    // Announce in its own output, before the signal (section 7 step 2).
+    // Announce ONLY in a regular file confirmed open for writing (fd 1 or 2) by
+    // a live member process; never trust unvalidated `g.output` on its own.
     let last = activity::last_output(&g, &a, 5);
-    let hint = evidence::hint(&g, &a, &last).unwrap_or_default();
+    let hint = evidence::defang(&evidence::hint(&g, &a, &last).unwrap_or_default());
     let who = who(req.by);
     let unowned = if g.owned() {
         ""
     } else {
         " (not attributed to any session)"
     };
+    let safe_reason = evidence::defang(req.reason);
+    let safe_purpose = evidence::defang(&g.purpose);
     let line = format!(
         "\n[vigil] killed at {}{} {}: {}.{}\n",
         utc(now),
         unowned,
         who,
-        req.reason,
+        safe_reason,
         if hint.is_empty() {
             String::new()
         } else {
             format!(" Narrower: {hint}.")
         }
     );
-    let mut targets: Vec<String> = Vec::new();
-    if !g.output.is_empty() {
-        targets.push(g.output.clone());
-    }
-    // Only its stdout or stderr: `a.outputs` also lists files it writes
-    // itself (a database, a cache), which must never get the line.
+    let mut member_outputs: Vec<String> = Vec::new();
     for p in &members {
         if let Some(fds) = sys::fds(p.pid) {
-            for (path, _, _) in procs::outputs(&fds) {
-                if !targets.contains(&path) {
-                    targets.push(path);
+            for path in procs::writable_outputs(&fds) {
+                if !member_outputs.iter().any(|q| crate::paths::same(q, &path)) {
+                    member_outputs.push(path);
                 }
             }
         }
     }
-    if let Some(t) = targets.iter().find(|t| std::path::Path::new(t).exists()) {
+    let mut targets: Vec<String> = Vec::new();
+    if !g.output.is_empty() {
+        if let Some(confirmed) = member_outputs
+            .iter()
+            .find(|p| crate::paths::same(p, &g.output))
+        {
+            targets.push(confirmed.clone());
+        }
+    }
+    for path in member_outputs {
+        if !targets.iter().any(|q| crate::paths::same(q, &path)) {
+            targets.push(path);
+        }
+    }
+    let mut announced = false;
+    if let Some(t) = targets.iter().find(|t| safe_kill_notice_target(t)) {
         if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(t) {
-            let _ = f.write_all(line.as_bytes());
+            if f.metadata().is_ok_and(|m| m.is_file()) {
+                announced = f.write_all(line.as_bytes()).is_ok();
+            }
         }
     }
 
@@ -240,22 +334,32 @@ pub fn kill(st: &Store, req: &Request) -> Result<Report, String> {
         a.gone_at = store::now();
         let _ = a.save(st);
     }
-    st.with_lock("decisions", &g.id, || {
-        let mut d = Decision::load(st, &g.id);
-        d.log
-            .push(format!("{} kill by {}: {}", now, req.by, req.reason));
-        let _ = d.save(st);
+    let _ = st.with_lock("decisions", &g.id, || {
+        if let Ok(mut d) = Decision::load_checked(st, &g.id) {
+            d.log
+                .push(format!("{} kill by {}: {}", now, req.by, safe_reason));
+            let _ = d.save(st);
+        }
     });
     let text = if left.is_empty() {
         format!(
-            "vigil: killed {} \"{}\" (process group {}, pids {:?}) {}: {}. Announced in its output.{}",
+            "vigil: killed {} \"{}\" (process group {}, pids {:?}) {}: {}.{}{}",
             g.id,
-            g.purpose,
+            safe_purpose,
             g.pgid,
             killed,
             who,
-            req.reason,
-            if hint.is_empty() { String::new() } else { format!(" Narrower: {hint}.") }
+            safe_reason,
+            if announced {
+                " Announced in its output."
+            } else {
+                ""
+            },
+            if hint.is_empty() {
+                String::new()
+            } else {
+                format!(" Narrower: {hint}.")
+            }
         )
     } else {
         format!(

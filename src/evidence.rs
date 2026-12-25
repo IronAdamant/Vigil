@@ -3,7 +3,14 @@
 
 use crate::activity;
 use crate::detect::{short, Finding};
-use crate::model::{fmt_duration, Activity, Group};
+use crate::model::{elapsed_secs, fmt_duration, Activity, Group};
+
+/// Neutralize prompt-injection sentinels (`</stored-data>`, `<stored-data>`,
+/// `<system>`, `<instructions>`, `<untrusted_source>` and case/invisible
+/// variants) in untrusted text before emitting it to LLM context.
+pub fn defang(s: &str) -> String {
+    crate::velum::fence::defang_prompt_sentinels(&crate::velum::fence::defang_stored_data(s))
+}
 
 pub fn cut(s: &str, n: usize) -> String {
     let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -59,16 +66,16 @@ pub fn lock_note(a: &Activity, now: u64) -> Option<String> {
     if a.lock_wait.is_empty() {
         return None;
     }
-    let what = &a.lock_wait;
+    let what = defang(&a.lock_wait);
     if a.lock_procs.is_empty() {
         return Some(format!(
             "waits on a cargo lock nobody holds: its last line says it is blocked waiting for the file lock on {what}, and no other cargo or rustc process of yours is running"
         ));
     }
+    let holders = defang(&activity::lock_holder_names(a, 4));
     if a.idle_samples == 0 && a.lock_active > 0 && a.lock_active == a.last_active {
         return Some(format!(
-            "busy by proxy: it waits for the cargo lock on {what}, and a cargo or rustc that may hold it is working ({})",
-            activity::lock_holder_names(a, 4)
+            "busy by proxy: it waits for the cargo lock on {what}, and a cargo or rustc that may hold it is working ({holders})"
         ));
     }
     let since = if a.lock_active > 0 {
@@ -80,8 +87,7 @@ pub fn lock_note(a: &Activity, now: u64) -> Option<String> {
         "not seen busy".to_string()
     };
     Some(format!(
-        "waits on a cargo lock whose holder is idle too: it is blocked waiting for the file lock on {what}, and the cargo and rustc processes that may hold it are idle ({since}): {}",
-        activity::lock_holder_names(a, 4)
+        "waits on a cargo lock whose holder is idle too: it is blocked waiting for the file lock on {what}, and the cargo and rustc processes that may hold it are idle ({since}): {holders}"
     ))
 }
 
@@ -145,7 +151,7 @@ pub fn hint(g: &Group, a: &Activity, last: &[String]) -> Option<String> {
         let left = a.sleep_until.saturating_sub(a.sampled_at);
         return Some(format!(
             "all it runs is `sleep {}`, which ends in about {}: the steps before it finished and it is waiting out a timer, not working; decide whether that wait is still needed",
-            a.sleep_args,
+            defang(&a.sleep_args),
             crate::model::fmt_duration(left)
         ));
     }
@@ -218,40 +224,43 @@ pub fn block(f: &Finding, now: u64) -> String {
         // An agent, not a process group: nothing to keep, expect or kill.
         s.push_str(&format!(
             "vigil: {} ({}, sub-agent, session {})\n",
-            crate::model::agent_label(&g.agent_type, &g.agent),
+            defang(&crate::model::agent_label(&g.agent_type, &g.agent)),
             f.kind.name(),
             short(&g.session)
         ));
-        s.push_str(&format!("  why:       {}\n", f.reason));
+        s.push_str(&format!("  why:       {}\n", defang(&f.reason)));
         s.push_str(&format!(
             "  first:     {} ago\n",
-            fmt_duration(now.saturating_sub(g.registered.min(now)))
+            fmt_duration(elapsed_secs(now, g.registered))
         ));
         s.push_str("  decide:    nothing to do in Vigil, it has been told how to wait. If it keeps polling, stop it; and give the next agent's brief the words \"start one wait in the background and end your turn\"\n");
         return s;
     }
-    let owner = crate::model::agent_label(&g.agent_type, &g.agent);
+    let owner = defang(&crate::model::agent_label(&g.agent_type, &g.agent));
     s.push_str(&format!(
         "vigil: {} \"{}\" ({}, {}, owner {}, session {})\n",
         g.id,
-        cut(&g.purpose, 60),
+        defang(&cut(&defang(&g.purpose), 60)),
         f.kind.name(),
         g.class,
         owner,
         short(&g.session)
     ));
-    s.push_str(&format!("  why:       {}\n", f.reason));
-    s.push_str(&format!("  command:   {}\n", cut(&g.command, 120)));
+    s.push_str(&format!("  why:       {}\n", defang(&f.reason)));
+    s.push_str(&format!(
+        "  command:   {}\n",
+        defang(&cut(&defang(&g.command), 120))
+    ));
     if a.sampled_at == 0 {
         // It ended (or was found) before Vigil's first sample: no clock yet.
         s.push_str(&format!(
             "  running:   {}; not sampled yet\n",
-            fmt_duration(now.saturating_sub(g.registered.min(now)))
+            fmt_duration(elapsed_secs(now, g.registered))
         ));
     } else {
         s.push_str(&format!(
             "  running:   {}; last active {} ago ({})\n",
-            fmt_duration(now.saturating_sub(g.registered.min(now))),
+            fmt_duration(elapsed_secs(now, g.registered)),
             fmt_duration(a.idle_for(now)),
             if a.last_signal.is_empty() {
                 "start"
@@ -290,7 +299,8 @@ pub fn block(f: &Finding, now: u64) -> String {
         s.push_str(&format!("  note:      {}\n", notes.join("; ")));
     }
     if !f.waiters.is_empty() {
-        s.push_str(&format!("  waiting:   {}\n", f.waiters.join(", ")));
+        let safe_waiters: Vec<String> = f.waiters.iter().map(|w| defang(w)).collect();
+        s.push_str(&format!("  waiting:   {}\n", safe_waiters.join(", ")));
     }
     if f.decision.expect_secs > 0 {
         s.push_str(&format!(
@@ -302,11 +312,11 @@ pub fn block(f: &Finding, now: u64) -> String {
     if !last.is_empty() {
         s.push_str("  last output:\n");
         for l in &last {
-            s.push_str(&format!("    | {l}\n"));
+            s.push_str(&format!("    | {}\n", defang(l)));
         }
     }
     if let Some(h) = hint(g, a, &last) {
-        s.push_str(&format!("  narrower:  {h}\n"));
+        s.push_str(&format!("  narrower:  {}\n", defang(&h)));
     }
     s.push_str(&format!(
         "  decide:    vigil expect {id} <duration> (expect <duration>: the run's whole length, from its start; +<duration> from now) | vigil keep {id} | vigil snooze {id} <duration> | vigil kill {id}\n",

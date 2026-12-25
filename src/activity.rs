@@ -155,6 +155,18 @@ fn command_candidates(cmd: &str) -> Vec<(String, Vec<String>)> {
     }
 }
 
+/// True when `pgid` is Vigil's own process group or contains any host agent
+/// (Claude Code / Antigravity) or Vigil process — refusing adoption prevents
+/// leaking host-agent logs/ports or adopting a shared host console.
+fn is_unsafe_pgid(pgid: i32, snap: &Snapshot, me: i32, my_pgid: i32) -> bool {
+    if pgid <= 1 || (my_pgid > 1 && pgid == my_pgid) {
+        return true;
+    }
+    snap.group(pgid)
+        .iter()
+        .any(|m| m.pid == me || procs::is_host_agent(m) || procs::is_vigil(m))
+}
+
 /// Resolve a task registered without an output path (such as an AGY
 /// `IsDaemon: true` command) by matching live unclaimed processes started
 /// around or after registration whose argv matches `g.command`, preferring
@@ -178,15 +190,16 @@ fn resolve_by_command(
     }
     let want_cmd = g.command.trim().to_ascii_lowercase();
     let me = std::process::id() as i32;
+    let my_pgid = snap.procs.get(&me).map(|p| p.pgid).unwrap_or(0);
 
     let mut best: Option<(&sys::ProcInfo, bool)> = None;
     for p in snap.mine() {
         if p.pid == me
             || p.start_us < min_start_us
             || claimed.contains(&p.pgid)
-            || p.comm.eq_ignore_ascii_case("vigil")
-            || p.comm.eq_ignore_ascii_case("vigil-mcp")
-            || procs::is_claude(p)
+            || procs::is_vigil(p)
+            || procs::is_host_agent(p)
+            || is_unsafe_pgid(p.pgid, snap, me, my_pgid)
         {
             continue;
         }
@@ -235,7 +248,9 @@ fn resolve_by_command(
                     && !claimed.contains(&up.pgid)
                     && up.start_us >= min_start_us
                     && up.start_us <= p.start_us
-                    && !procs::is_claude(up)
+                    && !procs::is_host_agent(up)
+                    && !procs::is_vigil(up)
+                    && !is_unsafe_pgid(up.pgid, snap, me, my_pgid)
                     && sys::argv(up.pid).is_some_and(|av| {
                         av.join(" ").to_ascii_lowercase().contains(&want_cmd)
                     }) =>
@@ -860,6 +875,9 @@ pub fn exit_code(g: &Group) -> Option<String> {
 /// The last `n` non-empty lines of a file, reading at most its last 64 KiB.
 pub fn tail(path: &str, n: usize) -> Option<Vec<String>> {
     use std::io::{Read, Seek, SeekFrom};
+    if crate::velum::root::is_windows_device_path(path) {
+        return None;
+    }
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let start = len.saturating_sub(64 * 1024);
@@ -1047,5 +1065,41 @@ mod tests {
             30,
             false
         ));
+    }
+
+    #[test]
+    fn unsafe_pgid_rejects_host_agents_vigil_and_own_group() {
+        use crate::procs::Snapshot;
+        let mk = |pid: i32, pgid: i32, comm: &str| crate::sys::ProcInfo {
+            pid,
+            ppid: 1,
+            pgid,
+            uid: 7,
+            start_us: 1_000,
+            start_id: 1_000,
+            comm: comm.into(),
+            zombie: false,
+            stopped: false,
+        };
+        let snap = Snapshot {
+            procs: [
+                (10, mk(10, 100, "antigravity-cli")),
+                (11, mk(11, 100, "cmd")),
+                (20, mk(20, 200, "claude")),
+                (21, mk(21, 200, "sh")),
+                (30, mk(30, 300, "vigil-mcp")),
+                (31, mk(31, 300, "node")),
+                (40, mk(40, 400, "cargo")),
+                (50, mk(50, 500, "python")),
+            ]
+            .into_iter()
+            .collect(),
+            uid: 7,
+        };
+        assert!(super::is_unsafe_pgid(100, &snap, 99, 400)); // shared AGY console
+        assert!(super::is_unsafe_pgid(200, &snap, 99, 400)); // shared Claude console
+        assert!(super::is_unsafe_pgid(300, &snap, 99, 400)); // shared vigil-mcp console
+        assert!(super::is_unsafe_pgid(400, &snap, 99, 400)); // Vigil's own pgid
+        assert!(!super::is_unsafe_pgid(500, &snap, 99, 400)); // isolated task pgid
     }
 }

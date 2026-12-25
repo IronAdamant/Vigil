@@ -72,6 +72,11 @@ fn run_vigil(
         .env_remove("CLAUDECODE")
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("ANTIGRAVITY_AGENT")
+        .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+        .env_remove("AGY_PID")
+        .env_remove("ANTIGRAVITY_PID")
+        .env_remove("VIGIL_HOST_PID")
         .current_dir(dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

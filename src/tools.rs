@@ -1,9 +1,15 @@
 //! The MCP tools (SPEC.md section 11). Each tool lists its parameters once,
 //! so the schema and the unknown-argument check come from the same table.
 //! `watch` is not a tool: it has to run as a background task.
+//!
+//! All 8 tools support the suite-wide `project_root` + `allow_home_root`
+//! convention (resolving nearest git root, hard-refusing `$HOME`/filesystem
+//! roots unless explicitly allowed), and read tools default to compact output
+//! (`<= 2-4 KB`) with opt-in `verbose: true`.
 
 use crate::json::Value;
-use crate::ops::{self, Answer};
+use crate::ops::{self, Answer, QueryOpts};
+use crate::root;
 use crate::store::Store;
 
 pub struct Param {
@@ -76,54 +82,72 @@ const UNOWNED: Param = Param {
     description: "Allow killing a group no session owns (class unmarked). Default false.",
     required: false,
 };
+const PROJECT_ROOT: Param = Param {
+    name: "project_root",
+    kind: "string",
+    description: "Optional project or repository path. Resolves to the nearest git root and scopes reads to that repository; refuses $HOME and filesystem roots unless allow_home_root is true.",
+    required: false,
+};
+const ALLOW_HOME_ROOT: Param = Param {
+    name: "allow_home_root",
+    kind: "boolean",
+    description: "Allow project_root to name $HOME or a filesystem root. Default false.",
+    required: false,
+};
+const VERBOSE: Param = Param {
+    name: "verbose",
+    kind: "boolean",
+    description: "Return full untruncated diagnostic output (including full evidence blocks and all rows). Default false (compact <= 2-4 KB).",
+    required: false,
+};
 
 pub static TOOLS: &[Tool] = &[
     Tool {
         name: "vigil_list",
-        description: "List the watched process groups: id, class, owner, age, idle time, state (busy, idle, cannot-arrive, server, kept, snoozed; 'busy, beside <id>' is a wait counted busy while its owner's task <id> runs, 'busy, remote watcher (...)' a gh watcher inside its limit, 'shell exited <code>' a task whose shell has ended) and who waits on each.",
-        params: &[SESSION, ALL, SINCE],
+        description: "List the watched process groups: id, class, owner, age, idle time, state (busy, idle, cannot-arrive, server, kept, snoozed; 'busy, beside <id>' is a wait counted busy while its owner's task <id> runs, 'busy, remote watcher (...)' a gh watcher inside its limit, 'shell exited <code>' a task whose shell has ended) and who waits on each. Compact by default (verbose=true for full).",
+        params: &[SESSION, ALL, SINCE, PROJECT_ROOT, ALLOW_HOME_ROOT, VERBOSE],
         run: run_list,
     },
     Tool {
         name: "vigil_stale",
-        description: "What needs a decision now: idle groups, waits that cannot complete, leftovers, earlier sessions' processes and sub-agents found polling (short waits again and again), each with its evidence block (signals, last output, waiters, a narrower rerun hint). Changes nothing.",
-        params: &[SESSION],
+        description: "What needs a decision now: idle groups, waits that cannot complete, leftovers, earlier sessions' processes and sub-agents found polling (short waits again and again), each with structured signals, last output, waiters, and narrower rerun hint. Compact by default (verbose=true adds full evidence blocks). Changes nothing.",
+        params: &[SESSION, PROJECT_ROOT, ALLOW_HOME_ROOT, VERBOSE],
         run: run_stale,
     },
     Tool {
         name: "vigil_show",
-        description: "The full evidence block for one group, with its decision log.",
-        params: &[ID],
+        description: "The evidence block for one group, with its decision log. Compact by default (verbose=true for full history).",
+        params: &[ID, PROJECT_ROOT, ALLOW_HOME_ROOT, VERBOSE],
         run: run_show,
     },
     Tool {
         name: "vigil_expect",
         description: "Say how long a group should take in all (from its start), or pass +<duration> (e.g. +12m) for time from now. Prints the new clock-time deadline; Vigil asks again only if it is still idle past that.",
-        params: &[ID, DURATION, BY],
+        params: &[ID, DURATION, BY, PROJECT_ROOT, ALLOW_HOME_ROOT],
         run: run_expect,
     },
     Tool {
         name: "vigil_keep",
         description: "Leave a group alone: no check-in and no automatic step touches it (the session-ended rule included) until released or the time given passes.",
-        params: &[ID, UNTIL, BY],
+        params: &[ID, UNTIL, BY, PROJECT_ROOT, ALLOW_HOME_ROOT],
         run: run_keep,
     },
     Tool {
         name: "vigil_snooze",
         description: "Ask again about a group after this long, if it is still idle.",
-        params: &[ID, DURATION, BY],
+        params: &[ID, DURATION, BY, PROJECT_ROOT, ALLOW_HOME_ROOT],
         run: run_snooze,
     },
     Tool {
         name: "vigil_release",
         description: "Drop a keep mark or a snooze; the group is watched as usual again.",
-        params: &[ID, BY],
+        params: &[ID, BY, PROJECT_ROOT, ALLOW_HOME_ROOT],
         run: run_release,
     },
     Tool {
         name: "vigil_kill",
         description: "Kill a group: re-check its identity, write the reason into its output, TERM the process group, KILL what is left after 2 s, and prove it is gone. Refuses host agent processes, Vigil, other users' processes, and unmarked groups unless unowned is true. Respawn with your own shell tool.",
-        params: &[ID, REASON, UNOWNED, BY],
+        params: &[ID, REASON, UNOWNED, BY, PROJECT_ROOT, ALLOW_HOME_ROOT],
         run: run_kill,
     },
 ];
@@ -214,68 +238,114 @@ fn by(args: &Value) -> String {
         .unwrap_or_else(|| "main".into())
 }
 
+fn validate_opt_root(args: &Value) -> Result<Option<String>, String> {
+    match text(args, "project_root") {
+        Some(raw) => Ok(Some(root::resolve_project_root(
+            raw,
+            flag(args, "allow_home_root"),
+        )?)),
+        None => Ok(None),
+    }
+}
+
+fn query_opts(args: &Value) -> QueryOpts<'_> {
+    QueryOpts {
+        session: text(args, "session"),
+        project_root: text(args, "project_root"),
+        allow_home_root: flag(args, "allow_home_root"),
+        verbose: flag(args, "verbose"),
+    }
+}
+
+fn with_root(mut ans: Value, resolved: Option<String>) -> Value {
+    if let (Some(r), Value::Object(pairs)) = (resolved, &mut ans) {
+        if !pairs.iter().any(|(k, _)| k == "project_root") {
+            pairs.push(("project_root".into(), Value::str(r)));
+        }
+    }
+    ans
+}
+
 fn json(a: Result<Answer, String>) -> Result<Value, String> {
     a.map(|a| a.json)
 }
 
 fn run_list(args: &Value) -> Result<Value, String> {
     let ended = ops::ended_choice(flag(args, "all"), text(args, "since"))?;
-    json(ops::list(&Store::open(), ended, text(args, "session")))
+    json(ops::list_with(&Store::open(), ended, &query_opts(args)))
 }
 
 fn run_stale(args: &Value) -> Result<Value, String> {
-    json(ops::stale(&Store::open(), text(args, "session")))
+    json(ops::stale_with(&Store::open(), &query_opts(args)))
 }
 
 fn run_show(args: &Value) -> Result<Value, String> {
-    json(ops::show(&Store::open(), text(args, "id").unwrap_or("")))
+    json(ops::show_with(
+        &Store::open(),
+        text(args, "id").unwrap_or(""),
+        &query_opts(args),
+    ))
 }
 
 fn run_expect(args: &Value) -> Result<Value, String> {
-    json(ops::expect(
+    let resolved = validate_opt_root(args)?;
+    let out = json(ops::expect_for(
         &Store::open(),
         text(args, "id").unwrap_or(""),
         text(args, "duration").unwrap_or(""),
         &by(args),
-    ))
+        resolved.as_deref(),
+    ))?;
+    Ok(with_root(out, resolved))
 }
 
 fn run_keep(args: &Value) -> Result<Value, String> {
-    json(ops::keep(
+    let resolved = validate_opt_root(args)?;
+    let out = json(ops::keep_for(
         &Store::open(),
         text(args, "id").unwrap_or(""),
         text(args, "until"),
         &by(args),
-    ))
+        resolved.as_deref(),
+    ))?;
+    Ok(with_root(out, resolved))
 }
 
 fn run_snooze(args: &Value) -> Result<Value, String> {
-    json(ops::snooze(
+    let resolved = validate_opt_root(args)?;
+    let out = json(ops::snooze_for(
         &Store::open(),
         text(args, "id").unwrap_or(""),
         text(args, "duration").unwrap_or(""),
         &by(args),
-    ))
+        resolved.as_deref(),
+    ))?;
+    Ok(with_root(out, resolved))
 }
 
 fn run_release(args: &Value) -> Result<Value, String> {
-    json(ops::release(
+    let resolved = validate_opt_root(args)?;
+    let out = json(ops::release_for(
         &Store::open(),
         text(args, "id").unwrap_or(""),
         &by(args),
-    ))
+        resolved.as_deref(),
+    ))?;
+    Ok(with_root(out, resolved))
 }
 
 fn run_kill(args: &Value) -> Result<Value, String> {
-    let (a, failed) = ops::kill(
+    let resolved = validate_opt_root(args)?;
+    let (a, failed) = ops::kill_for(
         &Store::open(),
         text(args, "id").unwrap_or(""),
         text(args, "reason"),
         flag(args, "unowned"),
         &by(args),
+        resolved.as_deref(),
     )?;
     if failed {
         return Err(a.text);
     }
-    Ok(a.json)
+    Ok(with_root(a.json, resolved))
 }

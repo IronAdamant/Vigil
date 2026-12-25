@@ -15,17 +15,17 @@ One std-only Rust crate: the `vigil` CLI and the `vigil-mcp` stdio server (`vigi
 | `src/sys/procfs.rs` | Pure-Rust `/proc` parsers (`stat`, `io`, `fd`, `tcp`, `cmdline`, `environ`), unit-tested on all host OSes |
 | `src/sys/windows.rs` | 64-bit Windows backend: system process table, PEB, TCP owner tables, process handles, `TerminateProcess`; console = group |
 | `src/sys/unsupported.rs` | Stub backend for other OSes |
-| `src/paths.rs` | Cross-platform path comparison and joining (Windows `C:\x` vs Git Bash `/c/x`) |
-| `src/procs.rs` | Process-table snapshot and Claude task output path resolution |
-| `src/model.rs`, `src/store.rs` | Group, decision, activity, waiter, and session records; state dir storage outside any repo |
+| `src/paths.rs`, `src/root.rs` | Cross-platform path comparison/joining and dynamic `.git` root discovery with `$HOME`/filesystem-root/NTFS-ADS refusal |
+| `src/procs.rs` | Process-table snapshot, Claude/AGY host process identification, and task output path resolution |
+| `src/model.rs`, `src/model_session.rs`, `src/store.rs` | Group, decision, activity, waiter, and generalized host session records; safe elapsed-time arithmetic; state dir storage outside any repo |
 | `src/activity.rs` | Four activity signals (output/file growth, CPU, disk I/O, new connections) and idle clock |
-| `src/shell.rs`, `src/shell_ps.rs` | Static Bash and PowerShell command parsers: waits, detaching, `FileWait`, timers, polling loops, Claude/AGY wrappers |
-| `src/detect.rs`, `src/evidence.rs`, `src/poll.rs` | Due check-in rules, evidence block formatting, narrower rerun hints, polling detection and nudges |
+| `src/shell.rs`, `src/shell_ps.rs`, `src/shell_ps_wait.rs` | Static Bash and PowerShell command parsers: waits, detaching, `FileWait`, timers, polling loops, Claude/AGY wrappers |
+| `src/detect.rs`, `src/detect_cannot.rs`, `src/detect_session.rs`, `src/evidence.rs`, `src/poll.rs` | Due check-in rules, cannot-arrive checks, session/waiter liveness, evidence block formatting, narrower rerun hints, polling detection and nudges |
 | `src/kill.rs` | Identity re-check (pid, start time, argv hash), output announcement, TERM/KILL, proof of exit |
-| `src/hook.rs` | Claude Code and Antigravity (AGY) hooks, `vigil hook watch` (`asyncRewake`), AGY `agy-queue/` queueing & `PreInvocation` drain |
+| `src/hook.rs`, `src/hook_agy.rs`, `src/hook_detach.rs`, `src/hook_subagent.rs`, `src/hook_tool.rs` | Claude Code and Antigravity (`--host agy|claude|generic`) hooks, `vigil hook watch`, detached-child tracking, AGY `agy-queue/` queueing & `PreInvocation` drain |
 | `src/watch.rs`, `src/scan.rs` | `vigil watch`, section 9 session-end cleanup, pruning, hookless `vigil scan` |
-| `src/ops.rs`, `src/cli.rs`, `src/tools.rs`, `src/mcp.rs`, `src/json.rs`, `src/ready.rs` | Shared CLI/MCP operations, strict arg parsing, 8 MCP tool definitions, stdio server, `vigil ready` |
-| `tests/` | `zero_deps.rs`, `npm_versions.rs`, `mcp.rs`, `polling.rs`, `round6.rs`, `sys_linux.rs`, `sys_macos.rs`, `sys_windows.rs`, `scenarios.rs`, `scenarios_windows.rs`, `fixtures/stall.rs` |
+| `src/ops.rs`, `src/ops_stale.rs`, `src/ops_decide.rs`, `src/compact.rs`, `src/cli.rs`, `src/tools.rs`, `src/mcp.rs`, `src/json.rs`, `src/ready.rs` | Shared CLI/MCP operations, compact-by-default output shaping (`<= 3 KB`), strict arg parsing, 8 MCP tool definitions, stdio server, 5-state `vigil ready` |
+| `tests/` | `zero_deps.rs`, `npm_versions.rs`, `mcp.rs`, `polling.rs`, `round6.rs`, `phase1d_session.rs`, `standalone_conventions.rs`, `standalone_qa_regressions.rs`, `standalone_common/mod.rs`, `sys_linux.rs`, `sys_macos.rs`, `sys_windows.rs`, `scenarios.rs`, `scenarios_windows.rs`, `fixtures/stall.rs` |
 
 ## Hard Invariants
 

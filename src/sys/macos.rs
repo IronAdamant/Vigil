@@ -458,6 +458,12 @@ pub fn signal_group(pgid: i32, sig: i32) -> io::Result<()> {
             "refusing to signal process group 0 or 1",
         ));
     }
+    if info(std::process::id() as i32).is_some_and(|p| p.pgid == pgid) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to signal own process group",
+        ));
+    }
     // SAFETY: killpg takes plain integers.
     if unsafe { killpg(pgid, sig) } == 0 {
         Ok(())

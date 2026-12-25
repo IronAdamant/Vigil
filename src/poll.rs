@@ -95,44 +95,48 @@ pub fn count(
     if !store::safe_name(sid) || !store::safe_name(agent) || !store::safe_name(&name) {
         return None;
     }
-    let rec = st.read(DIR, &name);
-    let mut times: Vec<u64> = rec
-        .as_ref()
-        .map(|r| strs(r, "times"))
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|t| t.parse().ok())
-        .filter(|t: &u64| now.saturating_sub(*t) < window())
-        .collect();
-    times.push(now);
-    let n = times.len() as u64;
-    let mut flagged_at = rec.as_ref().map(|r| u(r, "flagged_at")).unwrap_or(0);
-    let mut flagged_n = rec.as_ref().map(|r| u(r, "flagged_n")).unwrap_or(0);
-    let due = n >= count_min();
-    if due && flagged_at == 0 {
-        flagged_at = now;
-        flagged_n = n;
-    }
-    let _ = st.write(
-        DIR,
-        &name,
-        &Value::obj(vec![
-            ("session", Value::str(sid)),
-            ("agent", Value::str(agent)),
-            ("agent_type", Value::str(agent_type)),
-            ("at", Value::uint(now)),
-            (
-                "times",
-                Value::Array(times.iter().map(|t| Value::str(t.to_string())).collect()),
-            ),
-            ("last", Value::str(cmd)),
-            ("flagged_at", Value::uint(flagged_at)),
-            ("flagged_n", Value::uint(flagged_n)),
-            // How many the agent had made by the latest count, for the lead.
-            ("n", Value::uint(n)),
-        ]),
-    );
-    due.then(|| nudge(n))
+    st.with_lock(DIR, &name, || {
+        let rec = st.read(DIR, &name);
+        let mut times: Vec<u64> = rec
+            .as_ref()
+            .map(|r| strs(r, "times"))
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|t| t.parse().ok())
+            .filter(|t: &u64| now.saturating_sub(*t) < window())
+            .collect();
+        times.push(now);
+        let n = times.len() as u64;
+        let mut flagged_at = rec.as_ref().map(|r| u(r, "flagged_at")).unwrap_or(0);
+        let mut flagged_n = rec.as_ref().map(|r| u(r, "flagged_n")).unwrap_or(0);
+        let due = n >= count_min();
+        if due && flagged_at == 0 {
+            flagged_at = now;
+            flagged_n = n;
+        }
+        let _ = st.write(
+            DIR,
+            &name,
+            &Value::obj(vec![
+                ("session", Value::str(sid)),
+                ("agent", Value::str(agent)),
+                ("agent_type", Value::str(agent_type)),
+                ("at", Value::uint(now)),
+                (
+                    "times",
+                    Value::Array(times.iter().map(|t| Value::str(t.to_string())).collect()),
+                ),
+                ("last", Value::str(cmd)),
+                ("flagged_at", Value::uint(flagged_at)),
+                ("flagged_n", Value::uint(flagged_n)),
+                // How many the agent had made by the latest count, for the lead.
+                ("n", Value::uint(n)),
+            ]),
+        );
+        due.then(|| nudge(n))
+    })
+    .ok()
+    .flatten()
 }
 
 /// The main agent's findings: each live sub-agent found polling within the
@@ -146,6 +150,10 @@ pub fn findings(st: &Store, scope: &Scope, now: u64) -> Vec<Finding> {
         };
         let (sid, agent) = (s(&r, "session"), s(&r, "agent"));
         let flagged_at = u(&r, "flagged_at");
+        if sid.is_empty() {
+            st.remove(DIR, &name);
+            continue;
+        }
         if flagged_at == 0 || agent == "main" || agent.is_empty() {
             continue;
         }
@@ -164,13 +172,21 @@ pub fn findings(st: &Store, scope: &Scope, now: u64) -> Vec<Finding> {
         if scope.session.as_ref().is_some_and(|x| *x != sid) {
             continue;
         }
+        if let Some(root) = &scope.project_root {
+            let sess_proj = crate::model::Session::load(st, &sid)
+                .map(|ss| ss.project)
+                .unwrap_or_default();
+            if !crate::detect::path_in_project(&sess_proj, root) {
+                continue;
+            }
+        }
         let key = format!("polling@{sid}@{agent}");
         if !scope.include_told && told(st, &key) {
             continue;
         }
         let n = u(&r, "n").max(u(&r, "flagged_n"));
         let agent_type = s(&r, "agent_type");
-        let last = s(&r, "last");
+        let last = crate::evidence::defang(&s(&r, "last"));
         out.push(Finding {
             kind: Kind::Polling,
             group: Group {
@@ -192,7 +208,7 @@ pub fn findings(st: &Store, scope: &Scope, now: u64) -> Vec<Finding> {
                 "{} short waits within {}, each one a turn of its own: it polls instead of waiting once (the latest: `{}`). It was told at its {} to start one wait in the background and end its turn.",
                 n,
                 fmt_duration(window()),
-                crate::evidence::cut(&last, 100),
+                crate::evidence::defang(&crate::evidence::cut(&last, 100)),
                 ordinal(u(&r, "flagged_n").max(count_min())),
             ),
             key,

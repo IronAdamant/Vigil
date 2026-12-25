@@ -5,7 +5,8 @@ use crate::json::Value;
 use crate::store::{b, i, s, str_array, strs, u, Store};
 
 pub use crate::model_session::{
-    argv_hash, fmt_duration, parse_duration, Session, Waiter, MAX_DURATION_SECS,
+    argv_hash, elapsed_secs, fmt_duration, parse_duration, HostKind, Session, Waiter, HOST_AGY,
+    HOST_CLAUDE, HOST_GENERIC, MAX_DURATION_SECS,
 };
 
 /// One process of a group, with the start identity that makes it unique.
@@ -193,21 +194,31 @@ impl Decision {
         now < self.snooze_until
     }
 
-    pub fn load(st: &Store, id: &str) -> Decision {
-        match st.read("decisions", id) {
-            Some(v) => Decision {
+    /// Load `decisions/<id>.json`, returning `Err` if the file exists on disk
+    /// but cannot be read or parsed as a JSON object (fail-closed for safety).
+    pub fn load_checked(st: &Store, id: &str) -> Result<Decision, String> {
+        match st.read_checked("decisions", id)? {
+            Some(v) if matches!(v, Value::Object(_)) => Ok(Decision {
                 id: id.to_string(),
                 expect_secs: u(&v, "expect_secs"),
                 keep: b(&v, "keep"),
                 keep_until: u(&v, "keep_until"),
                 snooze_until: u(&v, "snooze_until"),
                 log: strs(&v, "log"),
-            },
-            None => Decision {
+            }),
+            Some(_) => Err(format!("decisions/{id}.json: expected JSON object")),
+            None => Ok(Decision {
                 id: id.to_string(),
                 ..Decision::default()
-            },
+            }),
         }
+    }
+
+    pub fn load(st: &Store, id: &str) -> Decision {
+        Decision::load_checked(st, id).unwrap_or_else(|_| Decision {
+            id: id.to_string(),
+            ..Decision::default()
+        })
     }
 
     pub fn save(&self, st: &Store) -> std::io::Result<()> {
@@ -340,13 +351,10 @@ impl Activity {
         )
     }
 
-    /// Seconds since the group was last active (0 when never sampled).
+    /// Seconds since the group was last active (`0` when uninitialized or in
+    /// the future, so raw Unix epoch timestamps are never reported as idle time).
     pub fn idle_for(&self, now: u64) -> u64 {
-        if self.last_active == 0 {
-            0
-        } else {
-            now.saturating_sub(self.last_active)
-        }
+        elapsed_secs(now, self.last_active)
     }
 }
 

@@ -142,6 +142,57 @@ pub fn is_claude(p: &ProcInfo) -> bool {
     }
 }
 
+/// An Antigravity (AGY) host process: runs as `agy`, `antigravity`,
+/// `antigravity-cli`, or `antigravity-server` (without `.exe` on Windows).
+pub fn is_agy(p: &ProcInfo) -> bool {
+    let comm = p.comm.to_ascii_lowercase();
+    let stem = comm.strip_suffix(".exe").unwrap_or(&comm);
+    if matches!(
+        stem,
+        "agy" | "antigravity" | "antigravity-cli" | "antigravity-server"
+    ) {
+        return true;
+    }
+    match sys::argv(p.pid) {
+        Some(a) => a.first().is_some_and(|a0| {
+            let norm = a0.replace('\\', "/").to_ascii_lowercase();
+            let base = norm.rsplit('/').next().unwrap_or(&norm);
+            let a_stem = base.strip_suffix(".exe").unwrap_or(base);
+            matches!(
+                a_stem,
+                "agy" | "antigravity" | "antigravity-cli" | "antigravity-server"
+            ) || norm.contains("/agy/bin/")
+                || norm.contains("/antigravity-cli/")
+        }),
+        None => false,
+    }
+}
+
+/// Any recognized coding-assistant host process (Claude Code or Antigravity).
+/// Protected from kills and excluded from `vigil scan` attribution.
+pub fn is_host_agent(p: &ProcInfo) -> bool {
+    is_claude(p) || is_agy(p)
+}
+
+/// A Vigil CLI or MCP server process (`vigil`, `vigil-mcp`, `vigil_mcp`, with or
+/// without `.exe`). Protected from `vigil kill` and excluded from `resolve_by_command`.
+pub fn is_vigil(p: &ProcInfo) -> bool {
+    let comm = p.comm.to_ascii_lowercase();
+    let stem = comm.strip_suffix(".exe").unwrap_or(&comm);
+    if matches!(stem, "vigil" | "vigil-mcp" | "vigil_mcp") {
+        return true;
+    }
+    match sys::argv(p.pid) {
+        Some(a) => a.first().is_some_and(|a0| {
+            let norm = a0.replace('\\', "/").to_ascii_lowercase();
+            let base = norm.rsplit('/').next().unwrap_or(&norm);
+            let a_stem = base.strip_suffix(".exe").unwrap_or(base);
+            matches!(a_stem, "vigil" | "vigil-mcp" | "vigil_mcp")
+        }),
+        None => false,
+    }
+}
+
 /// The parts of a Claude Code task output path:
 /// `<tmp>/claude-<uid>/<project-slug>/<session>/tasks/<task>.output`
 /// (on Windows `<tmp>\claude\<project-id>\<session>\tasks\<task>.output`).
@@ -199,6 +250,28 @@ pub fn outputs(fds: &[Fd]) -> Vec<(String, u64, bool)> {
             if (*fd == 1 || *fd == 2) && !v.iter().any(|(p, _, _): &(String, u64, bool)| p == path)
             {
                 v.push((path.clone(), *size, *unlinked));
+            }
+        }
+    }
+    v
+}
+
+/// Regular, still-linked files a process has confirmed open FOR WRITING at fd 1
+/// or 2 (stdout/stderr). Used by `kill` so kill notices only ever append to a
+/// file a live member actually holds open for writing.
+pub fn writable_outputs(fds: &[Fd]) -> Vec<String> {
+    let mut v = Vec::new();
+    for f in fds {
+        if let Fd::File {
+            fd,
+            path,
+            write,
+            unlinked,
+            ..
+        } = f
+        {
+            if (*fd == 1 || *fd == 2) && *write && !*unlinked && !v.contains(path) {
+                v.push(path.clone());
             }
         }
     }
@@ -382,7 +455,11 @@ pub fn old_builds(snap: &Snapshot, now_us: u64) -> Vec<OldBuild> {
             Some(OldBuild {
                 pid: p.pid,
                 command,
-                running_secs: now_us.saturating_sub(p.start_us) / 1_000_000,
+                running_secs: if p.start_us == 0 {
+                    0
+                } else {
+                    now_us.saturating_sub(p.start_us) / 1_000_000
+                },
                 exe: e,
             })
         })
