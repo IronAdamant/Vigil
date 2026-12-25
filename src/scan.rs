@@ -312,14 +312,7 @@ fn scan_inner(
     let projects: Vec<String> = projects
         .into_iter()
         .filter(|p| p.len() > 1)
-        .map(|p| {
-            if cfg!(windows) {
-                return crate::paths::real(&p);
-            }
-            std::fs::canonicalize(&p)
-                .map(|c| c.to_string_lossy().into_owned())
-                .unwrap_or(p)
-        })
+        .map(|p| crate::paths::real(&p))
         .collect();
     if session.is_none() {
         for (&pgid, ps) in &groups {

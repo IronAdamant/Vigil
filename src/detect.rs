@@ -225,7 +225,9 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         .session
         .as_ref()
         .and_then(|s| Session::load(st, s))
-        .map(|s| s.project);
+        .map(|s| s.project)
+        .filter(|p| !p.is_empty())
+        .map(|p| crate::paths::real(&p));
     let all = Group::all(st);
     let mut live_groups: Vec<Group> = Vec::new();
     let mut acts = std::collections::HashMap::new();
@@ -284,9 +286,11 @@ pub fn findings(st: &Store, scope: &Scope, snap: Option<&Snapshot>, now: u64) ->
         let ours = scope.session.as_ref().is_none_or(|s| *s == g.session);
         let alive = session_alive(st, &g.session, now);
         let session_ended = !g.session.is_empty() && !alive;
-        let same_project = current_project
-            .as_ref()
-            .is_some_and(|p| !p.is_empty() && crate::paths::same(p, &g.project));
+        let same_project = current_project.as_deref().is_some_and(|p| {
+            !p.is_empty()
+                && !g.project.is_empty()
+                && crate::paths::same(p, &crate::paths::real(&g.project))
+        });
         if !ours && (!same_project || alive) {
             continue;
         }

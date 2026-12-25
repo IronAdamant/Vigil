@@ -189,6 +189,7 @@ fn resolve_by_command(
         return false;
     }
     let want_cmd = g.command.trim().to_ascii_lowercase();
+    let project_real = (!g.project.is_empty()).then(|| crate::paths::real(&g.project));
     let me = std::process::id() as i32;
     let my_pgid = snap.procs.get(&me).map(|p| p.pgid).unwrap_or(0);
 
@@ -226,8 +227,9 @@ fn resolve_by_command(
         if !cmd_match {
             continue;
         }
-        let cwd_ok = !g.project.is_empty()
-            && sys::cwd(p.pid).is_some_and(|c| crate::paths::within(&c, &g.project));
+        let cwd_ok = project_real.as_deref().is_some_and(|proj| {
+            sys::cwd(p.pid).is_some_and(|c| crate::paths::within(&crate::paths::real(&c), proj))
+        });
         let better = match best {
             None => true,
             Some((b, b_cwd)) => (cwd_ok && !b_cwd) || (cwd_ok == b_cwd && p.start_us < b.start_us),
@@ -298,8 +300,9 @@ pub fn resolve_with_claimed(
     if g.output.is_empty() {
         return resolve_by_command(g, snap, claimed);
     }
-    for p in output_candidates(snap, &g.output) {
-        if writes_output(p.pid, &g.output) {
+    let out_real = crate::paths::real(&g.output);
+    for p in output_candidates(snap, &out_real) {
+        if writes_output(p.pid, &out_real) {
             let mut p = p;
             // At most a few steps up: a chain of parents is short.
             for _ in 0..8 {
@@ -309,7 +312,7 @@ pub fn resolve_with_claimed(
                             && up.uid == p.uid
                             && up.start_us <= p.start_us
                             && up.pgid != p.pgid
-                            && writes_output(up.pid, &g.output) =>
+                            && writes_output(up.pid, &out_real) =>
                     {
                         p = up;
                     }

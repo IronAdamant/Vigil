@@ -138,12 +138,13 @@ pub fn session_start(st: &Store, sid: &str, cwd: &str, now: u64, host: HostKind)
             )
         }
     ));
+    let cwd_real = crate::paths::real(cwd);
     let mut left = Vec::new();
     for g in Group::all(st) {
         if g.session == sid
             || g.project.is_empty()
-            || cwd.is_empty()
-            || !crate::paths::same(&g.project, cwd)
+            || cwd_real.is_empty()
+            || !crate::paths::same(&crate::paths::real(&g.project), &cwd_real)
         {
             continue;
         }

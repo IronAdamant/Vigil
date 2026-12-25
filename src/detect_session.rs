@@ -207,7 +207,8 @@ pub fn sample_for_scope(
     let current_project = session
         .and_then(|s| Session::load(st, s))
         .map(|s| s.project)
-        .filter(|p| !p.is_empty());
+        .filter(|p| !p.is_empty())
+        .map(|p| crate::paths::real(&p));
     let mut all = Group::all(st);
     all.sort_by_key(|g| g.registered);
     let mut claimed: std::collections::HashSet<i32> = all
@@ -226,9 +227,9 @@ pub fn sample_for_scope(
         }
         if let Some(sid) = session {
             if g.session != sid {
-                let same_project = current_project
-                    .as_deref()
-                    .is_some_and(|p| crate::paths::same(p, &g.project));
+                let same_project = current_project.as_deref().is_some_and(|p| {
+                    !g.project.is_empty() && crate::paths::same(p, &crate::paths::real(&g.project))
+                });
                 if !same_project || session_alive(st, &g.session, now) {
                     continue;
                 }

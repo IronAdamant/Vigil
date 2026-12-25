@@ -151,14 +151,7 @@ pub fn register_detached(
     let Ok(snap) = Snapshot::take() else { return 0 };
     let since_us = window.pre.saturating_sub(1) * 1_000_000;
     let until_us = window.until.saturating_mul(1_000_000);
-    let real = |p: &std::path::Path| {
-        if cfg!(windows) {
-            return crate::paths::real(&p.to_string_lossy());
-        }
-        std::fs::canonicalize(p)
-            .map(|c| c.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| p.to_string_lossy().into_owned())
-    };
+    let real = |p: &std::path::Path| crate::paths::real(&p.to_string_lossy());
     let mut folders = vec![cwd.to_string(), real(std::path::Path::new(cwd))];
     for d in shell::cd_dirs(cmd) {
         let p = if let Some(rest) = d.strip_prefix("~/") {
