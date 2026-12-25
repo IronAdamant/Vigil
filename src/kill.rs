@@ -119,6 +119,10 @@ pub fn safe_kill_notice_target(path: &str) -> bool {
         if anc.as_os_str().is_empty() {
             continue;
         }
+        #[cfg(target_os = "macos")]
+        if matches!(anc.to_str(), Some("/tmp" | "/var" | "/etc")) {
+            continue;
+        }
         let Ok(meta) = std::fs::symlink_metadata(anc) else {
             return false;
         };

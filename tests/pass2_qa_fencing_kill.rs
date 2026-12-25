@@ -400,7 +400,11 @@ fn vg_p2_2_kill_notice_refuses_unvalidated_symlink_protected_and_device_paths() 
 
     // 2. Confirmed live writable stdout file DOES receive the defanged kill notice.
     let real_log = root.join("real_output.log");
-    let log_file = std::fs::File::create(&real_log).unwrap();
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&real_log)
+        .unwrap();
     let mut sleeper2 = spawn_sleeper(&repo, Stdio::from(log_file));
     let sinfo2 = vigil::sys::info(sleeper2.0.id() as i32).expect("sleeper2 proc info");
     Group {

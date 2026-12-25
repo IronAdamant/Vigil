@@ -28,11 +28,7 @@ pub fn strip_verbatim(path: &str) -> String {
 /// Detect Windows NTFS Alternate Data Streams (`file:stream`), rejecting any
 /// colon outside a Windows drive prefix (`C:...`).
 pub fn has_ntfs_ads(path: &str) -> bool {
-    let plain = strip_verbatim(path);
-    let bytes = plain.as_bytes();
-    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    let is_win = cfg!(windows) || has_drive || plain.starts_with(r"\\") || plain.contains('\\');
-    is_win && vroot::has_ntfs_ads(Path::new(path))
+    vroot::has_ntfs_ads(Path::new(path))
 }
 
 fn collapse_segments<'a>(segs: impl Iterator<Item = &'a str>, is_abs: bool) -> Vec<&'a str> {
