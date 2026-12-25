@@ -1370,6 +1370,17 @@ fn q5_bash_script_grandchild_writing_own_log_is_busy() {
     )
     .unwrap();
     let c = e.task("tq5", "bash run.sh");
+    let step_log_file = e.dir.join("step1.log");
+    for _ in 0..100 {
+        if step_log_file
+            .metadata()
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
     e.main_waits_on(&["tq5"]);
     e.samples(5);
     let (_, out, _) = e.vigil(&["stale", "--session", &e.sid]);

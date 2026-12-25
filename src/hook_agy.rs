@@ -164,6 +164,12 @@ fn agy_response_task(v: &Value, tc: &Value) -> (String, String) {
                     .unwrap_or("");
                 let p = if cfg!(windows) {
                     uri.strip_prefix('/').unwrap_or(uri).replace('/', "\\")
+                } else if uri.len() >= 3
+                    && uri.as_bytes()[0] == b'/'
+                    && uri.as_bytes()[1].is_ascii_alphabetic()
+                    && uri.as_bytes()[2] == b':'
+                {
+                    uri[1..].to_string()
                 } else {
                     uri.to_string()
                 };
