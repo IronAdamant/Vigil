@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased (2026-12-26)
+
+### Added & Hardened (vNext Evolution, Velum v0.3.6 & Adversarial QA)
+- **Session/Hook Detection, Fencing Kill & Shared Suite Conventions:** Hardened AGY/Claude hook session tracking and fencing kills, added per-call `project_root` (refusing `$HOME`/system/drive-relative roots), compact-by-default MCP output (`verbose: true` opt-in), and 5-state `health` in `vigil ready --json`.
+- **MCP Framing, Modularity & Embedded `Velum v0.3.6` (`src/velum/`, 7 files, `stamp=b8c02bd0...`):** Retains an `8 KiB` prefix on oversized `>4 MiB` MCP lines to echo top-level primitive `"id"` in `-32600` responses, splits integration tests strictly `<500` executable LOC, and passes `velum embed-check src/velum` at `Velum v0.3.6` (`179` tests).
+
 ## 0.4.0 (2026-12-18)
 
 From a field report and code review:
