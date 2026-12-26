@@ -37,6 +37,9 @@ pub fn state_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("XDG_STATE_HOME").filter(|d| !d.is_empty()) {
         return PathBuf::from(d).join("vigil");
     }
+    if let Some(d) = std::env::var_os("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d).join("vigil");
+    }
     if cfg!(windows) {
         if let Some(d) = std::env::var_os("LOCALAPPDATA").filter(|d| !d.is_empty()) {
             return PathBuf::from(d).join("vigil");

@@ -97,9 +97,31 @@ fn scan_corrupt_state(st: &Store) -> Vec<String> {
 
 fn report_with_resolved(st: &Store, project_root: Option<&str>) -> Value {
     let procs = crate::procs::Snapshot::take();
-    let writable = std::fs::create_dir_all(&st.root).is_ok()
-        && store::write_atomic(&st.root.join(".ready"), b"ok").is_ok();
-    let _ = std::fs::remove_file(st.root.join(".ready"));
+    let writable = if st.root.exists() {
+        st.root.is_dir() && {
+            let ok = store::write_atomic(&st.root.join(".ready"), b"ok").is_ok();
+            let _ = std::fs::remove_file(st.root.join(".ready"));
+            ok
+        }
+    } else {
+        let mut cur = st.root.as_path();
+        let mut blocked = false;
+        while !cur.exists() {
+            match cur.parent() {
+                Some(p) if !p.as_os_str().is_empty() => cur = p,
+                _ => {
+                    blocked = true;
+                    break;
+                }
+            }
+        }
+        !blocked && cur.is_dir() && {
+            let probe = cur.join(format!(".vigil-ready-probe-{}", std::process::id()));
+            let ok = store::write_atomic(&probe, b"ok").is_ok();
+            let _ = std::fs::remove_file(&probe);
+            ok
+        }
+    };
     let now = store::now();
     let mut corrupt = if writable {
         scan_corrupt_state(st)
